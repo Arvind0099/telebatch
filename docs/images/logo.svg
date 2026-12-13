@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="TeleBatch">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2AABEE"/>
+      <stop offset="1" stop-color="#6D5DF6"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".28"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#bg)"/>
+  <rect width="128" height="128" rx="30" fill="url(#shine)"/>
+  <!-- the batch: three queued files -->
+  <rect x="20" y="78" width="30" height="8" rx="4" fill="#fff" opacity=".95"/>
+  <rect x="20" y="91" width="22" height="8" rx="4" fill="#fff" opacity=".7"/>
+  <rect x="20" y="104" width="14" height="8" rx="4" fill="#fff" opacity=".45"/>
+  <!-- the paper plane taking them away -->
+  <path d="M30 58 L104 26 L90 92 L66 78 Z" fill="#fff"/>
+  <path d="M66 78 L104 26 L58 72 L57 94 Z" fill="#DCE6FF"/>
+  <path d="M57 94 L66 78 L74 83 Z" fill="#B9C8FF"/>
+</svg>

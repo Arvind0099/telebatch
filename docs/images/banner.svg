@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="290" viewBox="0 0 800 290" role="img" aria-label="TeleBatch">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2AABEE"/>
+      <stop offset="1" stop-color="#6D5DF6"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".28"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2AABEE"/>
+      <stop offset=".55" stop-color="#6D5DF6"/>
+      <stop offset="1" stop-color="#A855F7"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#4F8DF7" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#4F8DF7" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="400" cy="78" rx="170" ry="90" fill="url(#glow)"/>
+  <g transform="translate(340 18) scale(.9375)">
+    <rect width="128" height="128" rx="30" fill="url(#bg)"/>
+    <rect width="128" height="128" rx="30" fill="url(#shine)"/>
+    <rect x="20" y="78" width="30" height="8" rx="4" fill="#fff" opacity=".95"/>
+    <rect x="20" y="91" width="22" height="8" rx="4" fill="#fff" opacity=".7"/>
+    <rect x="20" y="104" width="14" height="8" rx="4" fill="#fff" opacity=".45"/>
+    <path d="M30 58 L104 26 L90 92 L66 78 Z" fill="#fff"/>
+    <path d="M66 78 L104 26 L58 72 L57 94 Z" fill="#DCE6FF"/>
+    <path d="M57 94 L66 78 L74 83 Z" fill="#B9C8FF"/>
+  </g>
+  <text x="400" y="252" text-anchor="middle" fill="url(#word)"
+        font-family="'Segoe UI Variable Display','Segoe UI',Inter,-apple-system,BlinkMacSystemFont,'Helvetica Neue',Arial,sans-serif"
+        font-size="96" font-weight="800" letter-spacing="-3">TeleBatch</text>
+</svg>
