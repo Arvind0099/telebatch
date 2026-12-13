@@ -9,6 +9,7 @@ import shutil
 import signal
 import sys
 import time
+from collections.abc import Callable
 from html import escape
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from telebatch.utils.system import snapshot
 LOG = logging.getLogger("telebatch")
 
 DEFAULT_OPTIONS = {"quality": "720", "force": False, "caption": ""}
+LOOP_NOTE = ""  # why uvloop is not used, set by main()
 
 
 class App:
@@ -67,6 +69,8 @@ class App:
     # ── start ───────────────────────────────────────────────────────
     async def start(self) -> None:
         LOG.info("TeleBatch %s starting%s", __version__, " (demo: no Telegram)" if self.settings.demo else "")
+        loop = type(asyncio.get_running_loop())
+        LOG.info("Event loop: %s.%s%s", loop.__module__, loop.__qualname__, f" ({LOOP_NOTE})" if LOOP_NOTE else "")
         LOG.info("Times are shown in %s (%s, %s)", clock.name(), clock.label(), clock.offset())
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
@@ -233,18 +237,28 @@ class App:
                 LOG.exception("Automatic backup failed")
 
 
+def loop_factory() -> tuple[Callable[[], asyncio.AbstractEventLoop] | None, str]:
+    """uvloop where it runs, else asyncio's own loop, and why. Through
+    asyncio.Runner: the event-loop policy route (uvloop.install) is
+    deprecated. The choice is logged at start, so a missing uvloop shows."""
+    if sys.platform == "win32":
+        return None, "uvloop does not run on Windows"
+    try:
+        import uvloop
+    except ImportError as e:
+        return None, f"uvloop not available: {e}"
+    return uvloop.new_event_loop, ""
+
+
 def main(settings: Settings) -> None:
-    if sys.platform != "win32":
-        try:
-            import uvloop
-            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-        except ImportError:
-            pass
+    global LOOP_NOTE
+    factory, LOOP_NOTE = loop_factory()
 
     async def run() -> bool:
         return await App(settings).run()
     try:
-        restart = asyncio.run(run())
+        with asyncio.Runner(loop_factory=factory) as runner:
+            restart = runner.run(run())
     except KeyboardInterrupt:
         return
     if restart:

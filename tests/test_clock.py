@@ -1,8 +1,11 @@
 """TIMEZONE: one zone for everything people read; stored times stay UTC."""
+import asyncio
 import logging
+import sys
 import unittest
 from datetime import UTC, datetime
 
+from telebatch import app as app_module
 from telebatch.config import ConfigError, Settings
 from telebatch.log import ZonedFormatter
 from telebatch.utils import clock
@@ -77,3 +80,16 @@ class ClockTest(unittest.TestCase):
         clock.set_zone("UTC")
         self.assertEqual(ZonedFormatter("%(asctime)s").format(record), "1970-01-01 00:00:00", "a change applies at once")
 
+
+class LoopTest(unittest.TestCase):
+    def test_loop_choice_is_explained(self):
+        factory, note = app_module.loop_factory()
+        if sys.platform == "win32":
+            self.assertIsNone(factory)
+            self.assertIn("Windows", note)
+        elif factory is None:
+            self.assertIn("uvloop", note)
+        else:
+            self.assertEqual(note, "")
+            with asyncio.Runner(loop_factory=factory) as runner:
+                self.assertEqual(runner.run(asyncio.sleep(0, "ok")), "ok")
