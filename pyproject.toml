@@ -5,6 +5,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "Arvind0099" }]
+keywords = ["telegram-bot", "txt-downloader", "txt-uploader", "txt-to-video", "telegram-uploader",
+            "telegram-downloader", "batch-downloader", "bulk-downloader", "video-downloader",
+            "hls-downloader", "m3u8-downloader", "yt-dlp", "pyrogram", "self-hosted", "dashboard"]
 classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Programming Language :: Python :: 3 :: Only",

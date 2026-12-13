@@ -4,7 +4,7 @@
 
 ### Drop a file of links into Telegram. Get every file downloaded, uploaded and catalogued.
 
-<sub>Self-hosted batch downloader bot · live web dashboard · REST API · runs on a 512&nbsp;MB box</sub>
+<sub>A self-hosted <b>TXT downloader &amp; uploader</b> for Telegram · live web dashboard · REST API · runs on a 512&nbsp;MB box</sub>
 
 <br><br>
 
@@ -13,11 +13,24 @@
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docs/DEPLOY.md#docker-compose-on-any-vps)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-8B5CF6?style=for-the-badge)](LICENSE)
 
-**[Features](#features)** · **[Quick start](#quick-start)** · **[Deploy](#deploy)** · **[Usage](#usage)** · **[API](#batch-api)** · **[FAQ](#faq-and-troubleshooting)** · **[Docs](#documentation)**
+<code>txt downloader</code> <code>txt uploader</code> <code>txt to video</code> <code>telegram uploader</code> <code>bulk downloader</code> <code>m3u8 / HLS</code> <code>yt-dlp</code> <code>self-hosted</code>
+
+**[Features](#features)** · **[Screenshots](#screenshots)** · **[Quick start](#quick-start)** · **[Deploy](#deploy)** · **[Usage](#usage)** · **[API](#batch-api)** · **[FAQ](#faq-and-troubleshooting)** · **[Docs](#documentation)**
 
 <br>
 
-<img src="docs/images/queue.jpg" width="860" alt="The Queue page: overall progress, memory of the bot and its downloads, free slots and a running batch with live speeds">
+<img src="docs/images/queue.jpg" width="900" alt="The Queue page: overall progress, memory, free slots, the pipeline, time left and a running batch with live speeds">
+
+<br><br>
+
+<table>
+<tr>
+<td align="center" width="25%">📄<br><b>1 · Send a .txt</b><br><sub>One link per line, the title in front. Several batches in one file.</sub></td>
+<td align="center" width="25%">🎞️<br><b>2 · Pick a quality</b><br><sub>The bot checks the file and shows what it found before anything starts.</sub></td>
+<td align="center" width="25%">⚡<br><b>3 · It downloads</b><br><sub>Fair slots, live speed and time left, retries, restarts survived.</sub></td>
+<td align="center" width="25%">📬<br><b>4 · It uploads</b><br><sub>Numbered and captioned in your channel, and kept in a searchable library.</sub></td>
+</tr>
+</table>
 
 </div>
 
@@ -78,7 +91,66 @@ No default passwords, private networks blocked at every redirect, secrets masked
 </tr>
 </table>
 
-**Also inside:** big files split into playable parts · daily backups to Telegram (pinned) that a fresh server restores by itself · a dashboard with 6 themes, light and dark, a phone layout and no CDN or build step · charts per stage and per failure kind · share a page as a self-hosted link that expires · every time shown in your time zone · missing HLS pieces left out instead of failing the lecture · optional PDF watermark · a demo mode without Telegram.
+<details>
+<summary><b>Also inside</b></summary>
+<br>
+
+<table>
+<tr><td width="50%">✂️ Big files split into playable parts</td><td width="50%">💾 Daily backups to Telegram (pinned) that a fresh server restores by itself</td></tr>
+<tr><td width="50%">🎨 6 themes, light and dark, a phone layout, no CDN or build step</td><td width="50%">📈 Charts per stage and per failure kind</td></tr>
+<tr><td width="50%">🔗 Share a page as a self-hosted link that expires</td><td width="50%">🕒 Every time shown in your time zone</td></tr>
+<tr><td width="50%">🧩 Missing HLS pieces left out instead of failing the lecture</td><td width="50%">🖋️ Optional PDF watermark</td></tr>
+<tr><td width="50%">🧪 A demo mode without Telegram</td><td width="50%">🔌 Your own sources as plugins</td></tr>
+</table>
+</details>
+
+## Screenshots
+
+<table>
+<tr>
+<td width="36%" rowspan="2" valign="top" align="center">
+<img src="docs/images/telegram.jpg" alt="The bot in Telegram: a finished batch, a .txt file sent, the preview with the quality picker, and the live card of a running batch">
+<br><sub><b>In Telegram.</b> Send a <code>.txt</code>: the bot previews it, asks for a quality and keeps one live card per batch.</sub>
+</td>
+<td width="64%" valign="top" align="center">
+<img src="docs/images/batches.jpg" alt="Batches running on the Queue page: each file with its speed, size and time left">
+<br><sub><b>Batches running.</b> Every file with its speed, size and time left; the rest waits its turn.</sub>
+</td>
+</tr>
+<tr>
+<td valign="top" align="center">
+<img src="docs/images/newbatch.jpg" alt="The New batch dialog checking two batches as you type">
+<br><sub><b>+ New batch.</b> Drop or paste a file: it is checked as you type, batch by batch.</sub>
+</td>
+</tr>
+<tr>
+<td colspan="2" align="center">
+<img src="docs/images/library.jpg" width="49%" alt="The Library: every batch with its number of files">
+<img src="docs/images/library-batch.jpg" width="49%" alt="One batch opened in the Library: its files, sizes and actions">
+<br><sub><b>The library.</b> Every batch you ever ran; open one to search, rename, lock, export or share it.</sub>
+</td>
+</tr>
+</table>
+
+<details>
+<summary>More: failed files, the phone layout, live settings</summary>
+<br>
+<table>
+<tr>
+<td width="72%" valign="top">
+<img src="docs/images/failed.jpg" alt="The Failed page: failures per day, per kind and per step">
+<img src="docs/images/settings.jpg" alt="Live settings, changed while the bot runs">
+</td>
+<td width="28%" valign="top" align="center">
+<img src="docs/images/phone.jpg" alt="The Queue page on a phone">
+</td>
+</tr>
+<tr>
+<td align="center"><sub><b>Failed files</b> grouped by reason and step · <b>live settings</b>, no restart</sub></td>
+<td align="center"><sub><b>On a phone</b></sub></td>
+</tr>
+</table>
+</details>
 
 ## Quick start
 
@@ -90,8 +162,9 @@ pip install -r requirements.txt
 python -m telebatch demo
 ```
 
-Open <http://localhost:8080>, sign in with `admin` / `demo`, click **+ New batch** and paste a few links.
-The files end up in `demo-data/storage`. The demo listens only on your own machine.
+> [!TIP]
+> Open <http://localhost:8080>, sign in with `admin` / `demo`, click **+ New batch** and paste a few links.
+> The files end up in `demo-data/storage`. The demo listens only on your own machine.
 
 <details>
 <summary>The same with Docker</summary>
@@ -115,6 +188,10 @@ docker run --rm -p 127.0.0.1:8080:8080 -e HOST=0.0.0.0 telebatch python -m teleb
 | `OWNER_ID` | your numeric Telegram id, e.g. from [@userinfobot](https://t.me/userinfobot) |
 | `STORAGE_CHAT` | a channel you create, as `-100…`. Add the bot as **administrator** (post and pin messages) |
 
+> [!IMPORTANT]
+> The bot must be an **administrator** of the storage channel, allowed to post and pin messages. Otherwise it can't
+> upload anything or keep its backups there.
+
 Add `ADMIN_PASSWORD` (8 characters or more) if you want the dashboard; without it there is none.
 Set `TIMEZONE` (for example `Asia/Kolkata` or `Europe/Berlin`) to read every time in your zone.
 
@@ -130,10 +207,10 @@ Set `TIMEZONE` (for example `Asia/Kolkata` or `Europe/Berlin`) to read every tim
 | 📱 **Termux (Android)** | free, an old phone | ✅ | no | medium | [Termux](docs/DEPLOY.md#termux-android) |
 | ▲ **Vercel** | – | – | – | **can't run it** | [why not](docs/DEPLOY.md#why-not-vercel) |
 
-<p>
-<a href="https://heroku.com/deploy?template=https://github.com/Arvind0099/telebatch"><img src="https://www.herokucdn.com/deploy/button.svg" alt="Deploy to Heroku" height="32"></a>
-&nbsp;
-<a href="https://render.com/deploy?repo=https://github.com/Arvind0099/telebatch"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
+<p align="center">
+<a href="https://heroku.com/deploy?template=https://github.com/Arvind0099/telebatch"><img src="docs/images/deploy-heroku.svg" alt="Deploy to Heroku" height="52"></a>
+&nbsp;&nbsp;
+<a href="https://render.com/deploy?repo=https://github.com/Arvind0099/telebatch"><img src="docs/images/deploy-render.svg" alt="Deploy to Render" height="52"></a>
 </p>
 
 <details open>
@@ -196,9 +273,10 @@ git push heroku main
 heroku ps:type web=basic
 ```
 
-Heroku wipes the disk at every restart (at least once a day), so set `MONGO_URI`: without it the library comes back
-from the Telegram backup, but an unfinished queue is lost. `/stats` and the Queue page count down to the next
-automatic restart.
+> ⚠️ **Heroku wipes the disk at every restart** (at least once a day), so set `MONGO_URI`: without it the library comes
+> back from the Telegram backup, but an unfinished queue is lost.
+
+`/stats` and the Queue page count down to the next automatic restart.
 </details>
 
 <details>
@@ -577,8 +655,9 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Security problems: please report 
 
 ## Use it responsibly
 
-Download only what you are allowed to download and store. You are responsible for what your bot fetches and for who
-you `/allow`. Plugins run inside the bot with all its rights: only install code you trust.
+> [!CAUTION]
+> Download only what you are allowed to download and store. You are responsible for what your bot fetches and for
+> who you `/allow`. Plugins run inside the bot with all its rights: only install code you trust.
 
 ## Credits
 
