@@ -13,8 +13,8 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -27,10 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -t telebatch .
       - name: The image starts and answers
         run: |
-          docker run -d --name t -e UPDATE_YTDLP=false -e HOST=0.0.0.0 -p 8080:8080 telebatch python -m telebatch demo
+          # a container name needs two characters at least
+          docker run -d --name telebatch-ci -e UPDATE_YTDLP=false -e HOST=0.0.0.0 -p 8080:8080 telebatch python -m telebatch demo
           for i in $(seq 20); do curl -fs localhost:8080/health && exit 0; sleep 1; done
-          docker logs t; exit 1
+          docker logs telebatch-ci; exit 1
