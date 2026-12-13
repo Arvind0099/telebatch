@@ -26,6 +26,24 @@ HEADERS = {
 }
 
 
+def share_headers(script_hash: str = "") -> dict[str, str]:
+    """For a shared page (/s/…). It is served from the dashboard's own
+    origin, so the sandbox gives it an opaque origin: even an escaping bug
+    could not call /api/* with the admin's cookie. The one script it may run
+    is named by its hash; nothing is loaded from anywhere."""
+    script = f"script-src '{script_hash}'; " if script_hash else ""
+    sandbox = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox" if script_hash else "sandbox"
+    return {
+        "Content-Security-Policy": f"default-src 'none'; {script}style-src 'unsafe-inline'; img-src data:; "
+                                   f"base-uri 'none'; form-action 'none'; frame-ancestors 'none'; {sandbox}",
+        "X-Robots-Tag": "noindex, nofollow",
+        "Referrer-Policy": "no-referrer",  # a link clicked in a share must not carry the share's address
+        "Cache-Control": "no-store",       # revoking works at once
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+    }
+
+
 def same(given: str, expected: str) -> bool:
     """Constant-time, and an empty expectation matches nothing."""
     if not given or not expected:

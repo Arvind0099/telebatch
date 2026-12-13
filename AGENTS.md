@@ -52,6 +52,12 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   the look-up sends the variables' headers (`ctx.headers_for`), the second run the same
   header config. `MISSING_PIECES_MAX_PERCENT` is live: read it when it is used.
   `python -m pytest tests/test_hlsgaps.py` (needs ffmpeg).
+- Shared pages (`/s/`): one builder per page in `web/share.py`, made only from the helpers
+  in `web/sharepage.py`, which mask and escape every value as it goes in. Never mask the
+  finished page; never put in settings values, cookies, keys, user ids, or source links
+  the person did not ask for. No third-party paste service.
+- Chart colours come from what a thing is (`data-stage`, `data-k` from
+  `failkinds.colour()`), never from its position in a chart (`static/js/charts.js`).
 - Times are stored as Unix seconds (UTC) and the JSON API sends numbers. Text for people
   goes through `utils/clock.py` (`clock.stamp(ts)`, `clock.fmt(ts, pattern)`) or, in the
   browser, `when()` / `clockTime()` / `fullTime()` from `core.js`. Never `time.strftime`,

@@ -21,6 +21,7 @@ from telebatch.db.store import StoreError
 from telebatch.storage import thumbs
 from telebatch.storage.telegram import flood_seconds
 from telebatch.utils import clock, proc
+from telebatch.utils.system import restart_text
 from telebatch.utils.text import clip, human_size, human_time
 
 PAGE = 8
@@ -649,13 +650,19 @@ def _var_saved(app, scope: int, name: str) -> str:
 async def stats(app, message, args) -> None:
     system, totals, sync = await asyncio.gather(app.system(), app.store.totals(), app.sync.status())
     cache = app.store.cache_stats()
-    lines = [f"🕐 {escape(clock.stamp(time.time()))}", "",
-             f"🧠 Memory: {system['memory_mb']} MB" + (f" of {system['memory_limit_mb']} MB" if system["memory_limit_mb"] else ""),
-             f"💾 Disk: {system['disk_free_gb']} GB free", f"⚙️ CPU: {system['cpu']:.0f}%",
-             f"⏱ Up: {human_time(system['uptime'])}", "",
-             f"📦 {totals['batches']:,} batches, {totals['items']:,} files",
-             f"⚡ Memory cache: {cache['size']:,} entries, {cache['hit_rate']}% hits",
-             f"🗃 Database: {human_size(system['db_size'])}", ""]
+    lines = [f"🕐 {escape(clock.stamp(time.time()))}"]
+    if restart := system.get("restart"):  # only where the platform restarts daily (DYNO)
+        lines.append(f"♻️ Next platform restart: {restart_text(restart)}, "
+                     + ("batches continue by themselves" if restart.get("resumes") else "then /resume"))
+    lines += ["", f"🧠 Memory: {system['memory_mb']} MB"
+              + (f" of {system['memory_limit_mb']} MB" if system["memory_limit_mb"] else "")]
+    if "work_mb" in system:  # the bot's own files; the disk below is shared with whatever else runs there
+        lines.append(f"📁 Work folder: {human_size(system['work_mb'] * 1048576)} in {system['work_files']:,} file(s)")
+    lines += [f"💾 Disk: {system['disk_free_gb']} GB free", f"⚙️ CPU: {system['cpu']:.0f}%",
+              f"⏱ Up: {human_time(system['uptime'])}", "",
+              f"📦 {totals['batches']:,} batches, {totals['items']:,} files",
+              f"⚡ Memory cache: {cache['size']:,} entries, {cache['hit_rate']}% hits",
+              f"🗃 Database: {human_size(system['db_size'])}", ""]
     if not sync["enabled"]:
         lines.append("☁️ MongoDB: not used")
     else:

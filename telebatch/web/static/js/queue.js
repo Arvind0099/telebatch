@@ -1,7 +1,18 @@
-import {$, TZ_LABEL, api, ask, clockTime, esc, icon, setNumber, size, span, syncList, toast, when} from './core.js';
+import {legend, lineChart, segbar, sparkline} from './charts.js';
+import {$, SHARING, STAGES, STAGE_LABEL, TZ_LABEL, api, ask, clearDialog, clockTime, dtf, esc, icon, setNumber, shareDialog, size, span, stageOf, syncList, toast, when} from './core.js';
 
 const CIRCLE = 339.3;
-const STATES = {downloading: ['a1', 'Downloading'], uploading: ['a2', 'Uploading'], ready: ['info', 'Ready'], queued: ['', 'Waiting']};
+const TICK = 4000, SAMPLES = 90;  // the network and disk charts: one sample every 4 s, the last 6 minutes
+const OUTCOMES = [['uploaded', 'Uploaded', 'ok'], ['existing', 'Known', 'info'], ['failed', 'Failed', 'bad'], ['cancelled', 'Cancelled', 'warn']];
+const rate = v => `${size(v)}/s`;
+const hhmmss = t => dtf({hour: '2-digit', minute: '2-digit', second: '2-digit'}).format(new Date(t * 1000));
+
+/* "continues after the restart" when a run would outlast the next platform restart. */
+function restartNote(restart, eta) {
+  if (!restart || !eta) return '';
+  if (Date.now() / 1000 + eta < restart.earliest) return '';
+  return restart.resumes ? ' · continues after the platform restart' : ' · a platform restart comes first: /resume after it';
+}
 
 export function mount(page) {
   page.innerHTML = `
@@ -19,57 +30,79 @@ export function mount(page) {
     <div class="tile w1 h1 stat rise"><div class="top"><span class="label">${label}</span><span class="gl">${icon(ic)}</span></div>
       <div><div class="big"><span id="${k}B">0</span><small>/ <span id="${k}L">0</span></small></div><div class="slots" id="${k}S"></div></div></div>`; }).join('')}
     <div class="tile w1 h1 stat rise"><div class="top"><span class="label">Waiting</span><span class="gl">${icon('queue')}</span></div><div class="big" id="waiting">0</div></div>
-    <div class="tile w6 h1 strip rise"><div><span class="label">Uptime</span><b id="up">–</b></div><div><span class="label">Disk free</span><b id="disk">–</b></div>
+    <div class="tile w4 col rise"><div class="top"><span class="label">Pipeline now</span><span class="sub" id="pipeSum">&nbsp;</span></div>
+      <div class="grow col vmid"><div class="segbar tall" id="pipe"></div><div id="pipeKey"></div></div><div class="sub" id="restart" hidden></div></div>
+    <div class="tile col rise"><div class="top"><span class="label">Network</span><span class="gl">${icon('net')}</span></div>
+      <div class="duo"><div><span class="key line" data-stage="downloading">Download</span><b id="down">–</b></div><div><span class="key line" data-stage="uploading">Upload</span><b id="upl">–</b></div></div>
+      <div id="net"></div></div>
+    <div class="tile w3 h1 disk rise"><div class="col between"><div class="top"><span class="label">Work folder</span><span class="gl">${icon('disk')}</span></div>
+      <div class="big mid"><span id="work">0</span><small>MB · <span id="workFiles">0</span> files</small></div><div class="sub" id="machine">&nbsp;</div></div>
+      <svg class="spark" id="workSpark" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Work folder size over the last minutes"><path class="area"/><path class="line"/></svg></div>
+    <div class="tile w3 h1 strip rise"><div><span class="label">Uptime</span><b id="up">–</b></div>
       <div><span class="label">CPU</span><b id="cpu">–</b></div><div><span class="label">Processes</span><b id="procs">–</b></div><span class="grow"></span>
       <span class="sub"><span class="dot" id="live"></span> <span id="stamp">Connecting…</span></span></div>
   </section>
   <div id="holds"></div>
-  <div class="head"><h2>Batches</h2><button class="btn pri" id="add">${icon('plus')} New batch</button></div>
+  <div class="head"><h2>Batches</h2><div class="row wrap">${SHARING ? `<button class="btn sm" id="share">${icon('share')} Share</button>` : ''}<button class="btn sm" id="clear">${icon('trash')} Clear…</button><button class="btn pri" id="add">${icon('plus')} New batch</button></div></div>
   <div id="runs"></div>
   <div id="doneBox" hidden><div class="head"><h2>Just finished</h2></div><div class="tile list" id="done"></div></div>`;
 
-  const memory = [];
+  const memory = [], samples = [], work = [];
   const runsBox = $('#runs', page);
+  let last = null;
 
   function slots(el, busy, limit) {
     if (el.children.length !== Math.min(limit, 12)) el.innerHTML = '<i></i>'.repeat(Math.min(limit, 12));
     [...el.children].forEach((d, i) => d.classList.toggle('on', i < busy));
   }
-  function spark(values) {
-    if (values.length < 2) return;
-    const max = Math.max(...values) * 1.15 || 1, min = Math.min(...values) * .85;
-    const d = values.map((v, i) => `${i ? 'L' : 'M'}${(i / (values.length - 1) * 100).toFixed(1)} ${(38 - (v - min) / (max - min || 1) * 34).toFixed(1)}`).join(' ');
-    $('#spark .line', page).setAttribute('d', d);
-    $('#spark .area', page).setAttribute('d', d + ' L100 40 L0 40 Z');
+  /* The network and disk charts sample the latest picture at a steady pace
+     (the stream only speaks when something changed). Paused while hidden. */
+  function sample() {
+    if (document.hidden || !last) return;
+    let down = 0, up = 0;
+    for (const r of last.runs) for (const j of r.jobs) {
+      if (j.state === 'downloading') down += j.speed || 0; else if (j.state === 'uploading') up += j.speed || 0;
+    }
+    samples.push({t: Date.now() / 1000, down, up});
+    if (samples.length > SAMPLES) samples.shift();
+    $('#down', page).textContent = rate(down); $('#upl', page).textContent = rate(up);
+    lineChart($('#net', page), {times: samples.map(x => x.t), fmt: rate, label: hhmmss, series: [
+      {key: 'down', label: 'Download', stage: 'downloading', values: samples.map(x => x.down)},
+      {key: 'up', label: 'Upload', stage: 'uploading', values: samples.map(x => x.up)}]});
+    work.push(last.system.work_mb || 0); if (work.length > SAMPLES) work.shift();
+    sparkline($('#workSpark', page), work);
   }
+  const ticker = setInterval(sample, TICK);
 
   const newJob = () => {
     const el = document.createElement('div');
     el.className = 'jrow';
     el.innerHTML = `<span class="idx"></span><div class="grow"><div class="name clip"></div><div class="sub clip meta"></div><div class="bar"><i></i></div></div>
-      <span class="chip st"><span class="dot"></span><span></span></span><button class="btn ico bad" data-cancel-job title="Cancel this file" aria-label="Cancel this file">${icon('x')}</button>`;
+      <span class="schip st"><span></span></span><button class="btn ico bad" data-cancel-job title="Cancel this file" aria-label="Cancel this file">${icon('x')}</button>`;
     return el;
   };
   const fillJob = (el, j) => {
-    const [cls, label] = STATES[j.state] || ['', j.state];
+    const stage = stageOf(j);
     el.className = 'jrow ' + j.state;
     el.dataset.id = j.id;
+    el.dataset.stage = stage;
     $('.idx', el).textContent = j.position;
     const name = $('.name', el); name.textContent = j.title; name.title = j.url;
     const active = j.state === 'downloading' || j.state === 'uploading';
     $('.meta', el).textContent = active ? [j.phase, j.percent ? j.percent + '%' : '', j.total ? `${size(j.done)} of ${size(j.total)}` : j.done ? size(j.done) : '',
       j.speed ? size(j.speed) + '/s' : '', j.eta ? span(j.eta) + ' left' : ''].filter(Boolean).join(' · ') : (j.state === 'queued' && j.phase) || (j.lane === 'light' ? 'Document' : 'Media');
     $('.bar>i', el).style.width = (active ? j.percent : j.state === 'ready' ? 100 : 0) + '%';
-    const st = $('.st', el); st.className = 'chip st ' + cls;
-    st.lastElementChild.textContent = label;
-    st.firstElementChild.classList.toggle('live', active);
+    const st = $('.st', el);
+    st.dataset.stage = stage;
+    st.classList.toggle('live', active);
+    st.firstElementChild.textContent = STAGE_LABEL[stage];
   };
   const newRun = () => {
     const el = document.createElement('section');
     el.className = 'tile panel';
     el.innerHTML = `<div class="row wrap"><span class="ava"></span><div class="grow"><b class="what clip"></b><div class="sub who"></div></div>
-      <div class="row wrap chips"></div><button class="btn sm bad" data-cancel-run>Cancel</button></div>
-      <div class="bar seg"><i class="up"></i><i class="ex"></i><i class="fl"></i></div><div class="sub prog"></div><div class="jobs"></div><div class="sub more" hidden></div>`;
+      <div class="row wrap chips"></div>${SHARING ? `<button class="btn sm ico" data-share-run title="Share this batch's progress" aria-label="Share this batch's progress">${icon('share')}</button>` : ''}<button class="btn sm bad" data-cancel-run>Cancel</button></div>
+      <div class="done"></div><div class="sub prog"></div><div class="jobs"></div><div class="sub more" hidden></div>`;
     return el;
   };
   const fillRun = (el, r) => {
@@ -78,18 +111,41 @@ export function mount(page) {
     $('.ava', el).textContent = (r.name.match(/[\p{L}\p{N}]/u) || ['#'])[0].toUpperCase();
     $('.what', el).textContent = r.name;
     $('.who', el).textContent = [r.user || `user ${r.user_id}`, 'started ' + when(r.started)].join(' · ');
-    const working = r.jobs.filter(j => j.state === 'downloading' || j.state === 'uploading').length;
-    $('.chips', el).innerHTML = (r.via === 'api' ? '<span class="chip a2" title="Sent by a program through the API">API</span>' : '') + `<span class="chip a1">${working} active</span><span class="chip">${r.waiting} waiting</span>` + (n('failed') ? `<span class="chip bad">${n('failed')} failed</span>` : '');
-    $('.up', el).style.width = n('uploaded') / total * 100 + '%';
-    $('.ex', el).style.width = n('existing') / total * 100 + '%';
-    $('.fl', el).style.width = (n('failed') + n('cancelled')) / total * 100 + '%';
-    $('.prog', el).textContent = `${r.settled.toLocaleString()} of ${r.total.toLocaleString()} done · ${n('uploaded')} uploaded, ${n('existing')} known` + (r.eta ? ` · about ${span(r.eta)} left` : '');
+    const stages = {};
+    for (const j of r.jobs) if (j.state !== 'queued') { const s = stageOf(j); stages[s] = (stages[s] || 0) + 1; }
+    if (r.waiting) stages.queued = r.waiting;
+    $('.chips', el).innerHTML = (r.via === 'api' ? '<span class="chip a2" title="Sent by a program through the API">API</span>' : '')
+      + STAGES.filter(s => stages[s]).map(s => `<span class="schip" data-stage="${s}">${stages[s].toLocaleString()} ${esc(STAGE_LABEL[s].toLowerCase())}</span>`).join('')
+      + (n('failed') ? `<span class="chip bad">${n('failed')} failed</span>` : '');
+    segbar($('.done', el), OUTCOMES.map(([k, label, tone]) => ({key: k, label, tone, value: n(k)})), {total, name: 'Done'});
+    $('.prog', el).textContent = `${r.settled.toLocaleString()} of ${r.total.toLocaleString()} done · ${n('uploaded')} uploaded, ${n('existing')} known` + (r.eta ? ` · about ${span(r.eta)} left` : '') + restartNote(last && last.system.restart, r.eta);
     syncList($('.jobs', el), r.jobs, j => j.id, newJob, fillJob);
     const more = $('.more', el); more.hidden = !r.hidden;
     more.textContent = `+ ${r.hidden.toLocaleString()} more waiting`;
   };
 
+  function pipeline(d) {
+    const count = Object.fromEntries(STAGES.map(s => [s, 0]));
+    for (const r of d.runs) {
+      count.queued += r.waiting;
+      for (const j of r.jobs) if (j.state !== 'queued') count[stageOf(j)]++;
+    }
+    const parts = STAGES.map(s => ({key: s, label: STAGE_LABEL[s], stage: s, value: count[s]}));
+    const open = parts.reduce((n, p) => n + p.value, 0);
+    segbar($('#pipe', page), parts, {labels: true, name: 'Pipeline now'});
+    legend($('#pipeKey', page), parts);
+    $('#pipeSum', page).textContent = open ? `${open.toLocaleString()} open file${open === 1 ? '' : 's'}` : 'Nothing open';
+    const rs = d.system.restart, note = $('#restart', page);
+    note.hidden = !rs;
+    if (rs) {
+      const now = Date.now() / 1000, a = rs.earliest - now, b = rs.latest - now;
+      note.textContent = `Next platform restart (${rs.dyno}): ${b <= 0 ? 'overdue' : a > 0 ? `in ${span(a)} to ${span(b)}` : `any time now, at the latest in ${span(b)}`}`
+        + (rs.resumes ? '. Batches continue after it by themselves.' : '. Then /resume.');
+    }
+  }
+
   function render(d) {
+    last = d;
     const sum = k => d.runs.reduce((n, r) => n + (r.counts[k] || 0), 0);
     const total = d.runs.reduce((n, r) => n + r.total, 0), settled = d.runs.reduce((n, r) => n + r.settled, 0);
     const pct = total ? Math.round(settled / total * 100) : 0;
@@ -105,8 +161,12 @@ export function mount(page) {
     setNumber($('#mem', page), s.memory_mb);
     $('#memSub', page).textContent = s.memory_limit_mb ? `${Math.round(s.memory_mb / s.memory_limit_mb * 100)}% of ${s.memory_limit_mb} MB` : 'all processes together';
     memory.push(s.memory_mb); if (memory.length > 120) memory.shift();
-    spark(memory);
-    $('#up', page).textContent = span(s.uptime); $('#disk', page).textContent = s.disk_free_gb + ' GB';
+    sparkline($('#spark', page), memory);
+    pipeline(d);
+    setNumber($('#work', page), Math.round(s.work_mb || 0)); $('#workFiles', page).textContent = (s.work_files || 0).toLocaleString();
+    $('#machine', page).textContent = `Machine: ${s.disk_free_gb} GB free` + (s.disk_used_pct ? ` · ${s.disk_used_pct}% used` : '');
+    if (!samples.length) sample();
+    $('#up', page).textContent = span(s.uptime);
     $('#cpu', page).textContent = Math.round(s.cpu) + '%'; $('#procs', page).textContent = s.processes;
     holds(d.holds || []);
     if (!d.runs.length) {
@@ -161,6 +221,9 @@ export function mount(page) {
     if (!b) return;
     try {
       if (b.id === 'add') return await add();
+      if (b.id === 'share') return shareDialog({kind: 'queue', what: 'the queue'});
+      if (b.id === 'clear') return await clearDialog({what: 'queue', title: 'the queue', note: 'Open files are cancelled the way /cancel does it (what is uploaded stays), and what an earlier run left for /resume is dropped.'});
+      if ('shareRun' in b.dataset) { const panel = b.closest('.panel'); return shareDialog({kind: 'queue', params: {run_id: panel.dataset.id}, what: `“${$('.what', panel).textContent}”`}); }
       if ('cancelJob' in b.dataset) {
         const row = b.closest('.jrow');
         b.disabled = true; row.classList.add('gone');
@@ -181,7 +244,7 @@ export function mount(page) {
     await done;
   }
 
-  return () => { document.removeEventListener('visibilitychange', visible); clearTimeout(timer); if (source) source.close(); page.onclick = null; };
+  return () => { document.removeEventListener('visibilitychange', visible); clearTimeout(timer); clearInterval(ticker); if (source) source.close(); page.onclick = null; };
 }
 
 /* ── New batch: a file (chosen, dropped or pasted), checked as you type ── */

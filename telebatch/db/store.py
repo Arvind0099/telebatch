@@ -6,6 +6,7 @@ Three layers, fastest first:
 from __future__ import annotations
 
 import asyncio
+import bisect
 import gzip
 import json
 import logging
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from telebatch.core import failkinds
 from telebatch.core.models import Job, Outcome, Part
 from telebatch.db.integrity import (
     LibraryError,
@@ -33,6 +35,7 @@ from telebatch.db.integrity import (
 from telebatch.db.schema import LIBRARY, PRIVATE, SYNCED, has_fts
 from telebatch.db.sqlite import Database
 from telebatch.db.sync import SyncEngine, chunks, merge_sql, row_values
+from telebatch.utils import clock
 from telebatch.utils.aio import in_thread
 from telebatch.utils.cache import LRU, TTLCache
 from telebatch.utils.text import clip
@@ -45,6 +48,10 @@ KEEP_EVENTS = 5000
 KEEP_FAILURES = 3000
 KEEP_API_BATCHES = 500  # finished API submissions; open ones are always kept
 MAX_BACKUP_BYTES = 4 * 1024**3
+SUMMARY_DAYS = 14       # failures per day on the Failed page
+MAX_SHARES = 200        # shared links that work at the same time
+MAX_SHARES_BYTES = 32 * 1024**2  # what they store together (compressed); a push holds up to 500 rows in memory
+KEEP_REVOKED = 30 * 86400        # blanked shares are forgotten after this
 
 
 class StoreError(ValueError):
@@ -54,6 +61,10 @@ class StoreError(ValueError):
 def damaged_library(problem: str) -> StoreError:
     return StoreError(f"The library is damaged ({clip(problem, 160)}). Nothing was backed up. "
                       "/restart repairs it, then back up.")
+
+
+class ShareLimit(StoreError):
+    """Too many shared links (or too much in them) at the same time."""
 
 
 def _like(text: str) -> str:
@@ -162,6 +173,7 @@ class Store:
         self._known = LRU(50_000)        # file_id → True: "is it in the library?"
         self._kv = LRU(2_000)
         self._totals = TTLCache(ttl=15)
+        self._summary = TTLCache(ttl=3)  # the Failed page asks on every keystroke
         # This process. Queue rows it writes carry it: a start resumes only
         # rows of earlier processes (never a batch sent while it boots).
         self.boot_id = uuid.uuid4().hex[:12]
@@ -222,6 +234,7 @@ class Store:
         await self._write(work)
         self._known.put(job.file_id, True)
         self._totals.clear()
+        self._summary.clear()
 
     async def jobs_existing(self, jobs: list[Job]) -> None:
         now = time.time()
@@ -246,6 +259,7 @@ class Store:
             _event(c, job, Outcome.FAILED, job.reason, now)
             c.execute("DELETE FROM queue WHERE id = ?", (job.id,))
         await self._write(work)
+        self._summary.clear()
 
     async def jobs_cancelled(self, jobs: list[Job]) -> None:
         now = time.time()
@@ -504,7 +518,7 @@ class Store:
 
     # ── failures and history ────────────────────────────────────────
     async def failures_page(self, query: str = "", reason: str = "", offset: int = 0, limit: int = 25,
-                            unresolved: bool = False) -> tuple[list[dict], int]:
+                            unresolved: bool = False, kind: str = "") -> tuple[list[dict], int]:
         clauses, args = [], []
         if query:
             clauses.append("(title LIKE ? ESCAPE '\\' OR batch_name LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')")
@@ -512,6 +526,9 @@ class Store:
         if reason:
             clauses.append("reason = ?")
             args.append(reason)
+        if kind:
+            clauses.append("failure_kind(reason, stage) = ?")  # registered on every connection (sqlite.py)
+            args.append(kind)
         if unresolved:
             clauses.append("resolved = 0")
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
@@ -525,13 +542,39 @@ class Store:
         return await self.db.read(work)
 
     async def failure_summary(self) -> dict:
+        """Everything the Failed page draws. `failures` is a bounded table
+        (KEEP_FAILURES), so these GROUP BYs are allowed in a request."""
+        return await self._summary.get_or("summary", self._failure_summary)
+
+    async def _failure_summary(self) -> dict:
+        starts = day_starts(SUMMARY_DAYS)
+
         def work(c: sqlite3.Connection) -> dict:
             total, last = c.execute("SELECT COUNT(*), MAX(ts) FROM failures").fetchone()
-            rows = c.execute("SELECT reason, COUNT(*) AS n FROM failures GROUP BY reason ORDER BY n DESC LIMIT 5")
             open_ = c.execute("SELECT COUNT(*) FROM failures WHERE resolved = 0").fetchone()[0]
-            return {"total": total, "unresolved": open_, "last": last or 0,
-                    "reasons": [{"reason": r["reason"], "count": r["n"]} for r in rows]}
+            reasons = c.execute("SELECT reason, COUNT(*) AS n, MAX(stage = 'upload') AS up FROM failures "
+                                "GROUP BY reason ORDER BY n DESC LIMIT 5").fetchall()
+            kinds = dict(c.execute("SELECT failure_kind(reason, stage), COUNT(*) FROM failures GROUP BY 1").fetchall())
+            batches = c.execute("SELECT batch_name, COUNT(*) AS n FROM failures GROUP BY batch_name "
+                                "ORDER BY n DESC LIMIT 5").fetchall()
+            stages: dict[str, int] = {}
+            for stage, n in c.execute("SELECT stage, COUNT(*) FROM failures GROUP BY stage"):
+                stages[stage or "download"] = stages.get(stage or "download", 0) + n
+            batch_count = c.execute("SELECT COUNT(DISTINCT batch_name) FROM failures").fetchone()[0]
+            times = [r[0] for r in c.execute("SELECT ts FROM failures WHERE ts >= ?", (starts[0],))]
+            return {"total": total, "unresolved": open_, "last": last or 0, "batch_count": batch_count,
+                    "reasons": [{"reason": r["reason"], "count": r["n"],
+                                 "kind": failkinds.kind(r["reason"], "upload" if r["up"] else None)} for r in reasons],
+                    "kinds": [{"kind": k, "label": failkinds.label(k), "count": kinds.get(k, 0),
+                               "colour": failkinds.colour(k)} for k in failkinds.KINDS],
+                    "batches": [{"batch": r["batch_name"] or "–", "count": r["n"]} for r in batches],
+                    "stages": stages,
+                    "days": _per_day(starts, times)}
         return await self.db.read(work)
+
+    async def failure(self, failure_id: str) -> dict | None:
+        return await self.db.row("SELECT id, ts, user_id, batch_id, batch_name, title, url, stage, reason, detail, "
+                                 "command, resolved FROM failures WHERE id = ?", (failure_id,))
 
     async def failed_jobs(self, user_id: int | None = None, ids: list[str] | None = None) -> list[dict]:
         """Unresolved failures of a user, or the given ones, to be retried."""
@@ -548,12 +591,69 @@ class Store:
         now = time.time()
         await self._write(lambda c: c.executemany(
             "UPDATE failures SET resolved = 1, updated_at = ? WHERE id = ?", [(now, i) for i in ids]) and None)
+        self._summary.clear()
 
     async def count_failed(self, user_id: int) -> int:
         return await self.db.value("SELECT COUNT(*) FROM failures WHERE user_id = ? AND resolved = 0", (user_id,), 0)
 
-    async def clear_failures(self) -> int:
-        return await self._write(lambda c: c.execute("DELETE FROM failures").rowcount)
+    async def clear_failures(self, user_id: int | None = None) -> int:
+        """Everyone's, or one user's. The outbox delete trigger tells MongoDB."""
+        where, args = ("WHERE user_id = ?", (user_id,)) if user_id is not None else ("", ())
+        removed = await self._write(lambda c: c.execute(f"DELETE FROM failures {where}", args).rowcount)
+        self._summary.clear()
+        return removed
+
+    async def clear_events(self, user_id: int | None = None) -> int:
+        where, args = ("WHERE user_id = ?", (user_id,)) if user_id is not None else ("", ())
+        return await self._write(lambda c: c.execute(f"DELETE FROM events {where}", args).rowcount)
+
+    async def counts_by_user(self, table: str) -> dict[int, int]:
+        """How many rows each user has in `failures` or `events`: bounded
+        tables (KEEP_FAILURES, KEEP_EVENTS), indexed or small."""
+        if table not in ("failures", "events"):
+            raise ValueError(table)
+        rows = await self.db.rows(f"SELECT user_id, COUNT(*) AS n FROM {table} GROUP BY user_id")
+        return {r["user_id"]: r["n"] for r in rows}
+
+    async def queue_saved(self) -> list[tuple[str, int]]:
+        """(id, user_id) of queue rows an earlier process left (`owner` is not
+        this boot): what /resume continues. The caller leaves out the ones a
+        running batch holds. Rows a resume has claimed (queue_load) and rows
+        of a batch being submitted right now are this process's already."""
+        return await self.db.read(lambda c: [(r[0], r[1]) for r in c.execute(
+            "SELECT id, user_id FROM queue WHERE owner != ?", (self.boot_id,))])
+
+    async def queue_drop_saved(self, user_id: int | None, live: set[str]) -> tuple[int, set[str]]:
+        """Forget saved queue rows (of one user, or everyone's) that an
+        earlier process left and no running batch holds: (how many, the API
+        batches they belonged to). Only rows of other boots: a batch that is
+        being submitted, or a resume that is starting, owns its rows and
+        keeps them. Each file is recorded as cancelled, the way /cancel does
+        it, so the history shows it and its API batch counts it (_event)."""
+        now = time.time()
+
+        def work(c: sqlite3.Connection) -> tuple[int, set[str]]:
+            where, args = "owner != ?", [self.boot_id]
+            if user_id is not None:
+                where += " AND user_id = ?"
+                args.append(user_id)
+            rows = [r for r in c.execute(f"SELECT id, user_id, batch_id, batch_name, payload FROM queue WHERE {where}",
+                                         args) if r["id"] not in live]
+            tags: set[str] = set()
+            for r in rows:
+                try:
+                    job = Job.restore(id=r["id"], user_id=r["user_id"], batch_id=r["batch_id"],
+                                      batch_name=r["batch_name"], payload=json.loads(r["payload"]))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue  # unreadable: a resume would skip it too, there is nothing to record
+                _event(c, job, Outcome.CANCELLED, "cancelled", now)
+                if job.tag:
+                    tags.add(job.tag)
+            ids = [r["id"] for r in rows]
+            for part in chunks(ids, IN_CHUNK):
+                c.execute(f"DELETE FROM queue WHERE id IN ({','.join('?' * len(part))})", part)
+            return len(ids), tags
+        return await self._write(work)
 
     async def events(self, limit: int = 200, outcome: str = "") -> list[dict]:
         where, args = ("WHERE outcome = ?", [outcome]) if outcome else ("", [])
@@ -739,6 +839,7 @@ class Store:
         await in_thread(path.unlink, True)
         self._known.clear()
         self._totals.clear()
+        self._summary.clear()
         LOG.info("Rescue journal: %d upload(s) written into the library%s", len(entries),
                  f", {torn} unreadable line(s) skipped" if torn else "")
         return len(entries)
@@ -746,10 +847,10 @@ class Store:
     # ── backup, restore, housekeeping ───────────────────────────────
     async def make_backup(self, target: Path) -> Path:
         """A gzipped copy of the library. The queue, unsent sync notes,
-        anything stored under "secret:" and the PRIVATE tables (API keys)
-        stay out of it. It is checked before it is packed: the pinned backup
-        is what every fresh disk restores, so a damaged one must never get
-        there."""
+        anything stored under "secret:" and the PRIVATE tables (API keys,
+        shared pages) stay out of it. It is checked before it is packed: the
+        pinned backup is what every fresh disk restores, so a damaged one
+        must never get there."""
         raw = target.with_suffix(".tmp")
 
         def trim_check_pack() -> None:
@@ -764,7 +865,7 @@ class Store:
                 conn.execute("DELETE FROM queue")
                 conn.execute("DELETE FROM outbox")
                 conn.execute("DELETE FROM kv WHERE id LIKE 'secret:%'")
-                for table in PRIVATE:
+                for table in PRIVATE:  # API keys and shared pages stay out of backups
                     conn.execute(f"DELETE FROM {table}")
                 conn.execute("VACUUM")
             finally:
@@ -847,6 +948,7 @@ class Store:
         self._known.clear()
         self._kv.clear()
         self._totals.clear()
+        self._summary.clear()
         self.sync.nudge()
         counts["unreadable"] = unreadable
         await self.sync.after_merge()  # restored settings apply at once
@@ -861,13 +963,87 @@ class Store:
             c.execute("DELETE FROM api_batches WHERE id IN (SELECT id FROM api_batches WHERE state != 'open' "
                       "ORDER BY created_at DESC LIMIT -1 OFFSET ?)", (KEEP_API_BATCHES,))
         await self._write(work)
+        self._summary.clear()
         await self.db.outside(lambda c: (c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall(),
                                          c.execute("PRAGMA optimize").fetchall()) and None)
+
+    # ── shared pages ────────────────────────────────────────────────
+    async def share_put(self, share_id: str, kind: str, title: str, html: str, text: str, size: int,
+                        expires_at: float) -> None:
+        """`html` and `text` are gzip + base64 already. Refused (ShareLimit)
+        when too many links work at once or they hold too much together."""
+        now = time.time()
+
+        def work(c: sqlite3.Connection) -> None:
+            count, stored = c.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(html) + LENGTH(text)), 0) FROM shares "
+                "WHERE deleted = 0 AND (expires_at = 0 OR expires_at > ?)", (now,)).fetchone()
+            if count >= MAX_SHARES or stored + len(html) + len(text) > MAX_SHARES_BYTES:
+                raise ShareLimit("Too many shared links. Revoke some on the System page.")
+            c.execute("INSERT INTO shares (id, kind, title, html, text, size, created_at, expires_at, updated_at, deleted) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                      (share_id, kind, title[:200], html, text, size, now, expires_at, now))
+        await self._write(work)
+
+    async def share_get(self, share_id: str) -> dict | None:
+        return await self.db.row("SELECT id, kind, title, html, text, size, created_at, expires_at, deleted "
+                                 "FROM shares WHERE id = ?", (share_id,))
+
+    async def shares_list(self, limit: int = MAX_SHARES) -> list[dict]:
+        """The links that work now, newest first (never their content)."""
+        return await self.db.rows(
+            "SELECT id, kind, title, size, created_at, expires_at FROM shares WHERE deleted = 0 "
+            "AND (expires_at = 0 OR expires_at > ?) ORDER BY created_at DESC LIMIT ?", (time.time(), limit))
+
+    async def shares_count(self) -> int:
+        return await self.db.value("SELECT COUNT(*) FROM shares WHERE deleted = 0 AND (expires_at = 0 OR expires_at > ?)",
+                                   (time.time(),), 0)
+
+    async def share_revoke(self, share_id: str) -> bool:
+        """The content goes too (also from MongoDB): a revoked link is empty."""
+        return bool(await self._write(lambda c: c.execute(
+            "UPDATE shares SET deleted = 1, html = '', text = '', updated_at = ? WHERE id = ? AND deleted = 0",
+            (time.time(), share_id)).rowcount))
+
+    async def shares_housekeeping(self) -> tuple[int, int]:
+        """(expired links emptied, old revoked rows forgotten). Serving checks
+        the expiry itself; this only frees the space."""
+        now = time.time()
+
+        expired = "deleted = 0 AND expires_at != 0 AND expires_at <= ?"
+        old = "deleted = 1 AND updated_at < ?"
+        # A read first: most runs find nothing, and a write would wake the sync.
+        if not await self.db.value(f"SELECT EXISTS (SELECT 1 FROM shares WHERE {expired}) "
+                                   f"OR EXISTS (SELECT 1 FROM shares WHERE {old})", (now, now - KEEP_REVOKED), 0):
+            return 0, 0
+        return await self._write(lambda c: (
+            c.execute(f"UPDATE shares SET deleted = 1, html = '', text = '', updated_at = ? WHERE {expired}",
+                      (now, now)).rowcount,
+            c.execute(f"DELETE FROM shares WHERE {old}", (now - KEEP_REVOKED,)).rowcount))
 
     def cache_stats(self) -> dict:
         asked = self._known.hits + self._known.misses
         return {"size": len(self._known), "limit": self._known.size,
                 "hit_rate": round(self._known.hits / asked * 100, 1) if asked else 0.0}
+
+
+def day_starts(days: int, now: float | None = None) -> list[float]:
+    """Local midnights of the last `days` days of the zone, oldest first.
+    DST-correct (a day is 23 to 25 hours), never ts // 86400."""
+    starts = [clock.day_start(now)]
+    while len(starts) < days:
+        starts.insert(0, clock.day_start(starts[0] - 3600))
+    return starts
+
+
+def _per_day(starts: list[float], times: list[float]) -> list[dict]:
+    """Count times into the days that begin at `starts` (ascending)."""
+    counts = [0] * len(starts)
+    for ts in times:
+        i = bisect.bisect_right(starts, ts) - 1
+        if i >= 0:
+            counts[i] += 1
+    return [{"day": clock.fmt(start, "%Y-%m-%d"), "start": start, "count": n} for start, n in zip(starts, counts, strict=True)]
 
 
 def unpack_backup(source: Path, target: Path, check: bool = True) -> None:

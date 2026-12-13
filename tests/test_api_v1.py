@@ -490,6 +490,23 @@ class ApiTest(CoreTest):
         done = await self.until(key, paused["batch"]["id"], "done")
         self.assertEqual(done["counts"]["uploaded"], 2)
 
+    async def test_clearing_its_saved_files_on_the_dashboard_cancels_it(self):
+        key = await self.make_key()
+        self.gate.clear()
+        sent = await self.v1("POST", "/api/v1/batches", key, {"name": "Saved", "links": self.links("s1.pdf", "s2.pdf")},
+                             status=202)
+        await self.wait_for(lambda: len(self.app.scheduler._downloading) == 2)
+        await self.shutdown()
+        self.gate.set()
+        await self.boot(auto_resume=False)
+        self.assertEqual((await self.v1("GET", f"/api/v1/batches/{sent['batch']['id']}", key))["batch"]["state"], "paused")
+        self.assertEqual((await self.dash("POST", "/api/clear", {"what": "queue"}))["removed"], 2)
+        batch = (await self.v1("GET", f"/api/v1/batches/{sent['batch']['id']}", key))["batch"]
+        self.assertEqual((batch["state"], batch["counts"]["cancelled"], batch["settled"]), ("cancelled", 2, 2),
+                         "counted as cancelled, and over: not paused for ever")
+        history = (await self.dash("GET", "/api/history"))["events"]
+        self.assertEqual([e["outcome"] for e in history], ["cancelled", "cancelled"])
+
     # ── browsers ────────────────────────────────────────────────────
     async def test_cors_is_off_unless_origins_are_listed(self):
         key = await self.make_key()

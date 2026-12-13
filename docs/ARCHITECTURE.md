@@ -122,6 +122,10 @@ them before `sync.ready`.
 | After a left-out piece, every AES-128 piece gets its original IV | without an IV attribute the IV is the sequence number, and every later number moved |
 | `--enable-file-urls` only for our own copy, whose every address was checked | a remote playlist could name a local file, which would then be uploaded |
 | A second run starts in a fresh folder | tools resume pieces by number, and the numbers belong to the old playlist |
+| A shared page masks (with the one masker, `utils.masking.mask`: variables' values too) and escapes each value as it goes in (`web/sharepage.py`); the finished page is never run through the masker | the masker knows `cookie:` and long numbers: it would break the page's own CSS and script, and a value that is masked late may already be split over two cells |
+| Colours belong to things, not to charts: a stage or failure kind is `data-stage` / `data-k` (`--k0`…`--k8` in `app.css`), the same on every page and on shared pages | a legend learnt once reads everywhere; light and dark are checked once, in one place |
+| A stage is derived from state and phase in one place per side (`stageOf` in `core.js`, `job_stage` in `web/share.py`) | two copies that drift show one file in two colours |
+| Clearing the saved queue takes only rows of other boots (`queue.owner`) that no running batch holds, and records each as cancelled (`_event`) | a batch being submitted or a resume that is starting owns its rows; an API batch of the cleared files must end with exact counts, not stay paused |
 
 ## Stopping
 
@@ -159,3 +163,9 @@ never blamed.
   constant time; refused in the address; wrong keys braked per address like sign-ins;
   never in logs, messages or backups. No CORS unless `API_CORS_ORIGINS` lists exact
   origins, and never with credentials.
+* Shared links (`/s/<token>`, no sign-in): 144-bit random tokens, only their SHA-256
+  is stored; a page is a frozen copy with every value masked, links cut to their host
+  unless the person asked for them, no settings values, cookies, keys or user ids. It
+  is served in a sandbox (`default-src 'none'`, its one script by hash, no referrer,
+  `noindex`, no framing), expires (1 h, 24 h or 7 d) and can be revoked on the System
+  page. `SHARE_LINKS=false` turns all of it off.

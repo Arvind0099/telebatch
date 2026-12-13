@@ -1,7 +1,9 @@
+import {tip} from './charts.js';
 import {$, $$, api, debounce, esc, icon, toast} from './core.js';
 
 /* ── pages: one module each, swapped without a reload ── */
 const PAGES = {queue: 'Queue', library: 'Library', failed: 'Failed', history: 'History', logs: 'Logs', system: 'System', settings: 'Settings'};
+const ICONS = {queue: 'queue', library: 'library', failed: 'alert', history: 'clock', logs: 'logs', system: 'gear', settings: 'sliders'};
 let leave = null, current = '';
 
 async function show(path, push = true) {
@@ -9,6 +11,9 @@ async function show(path, push = true) {
   const name = url.pathname.slice(1) in PAGES ? url.pathname.slice(1) : 'queue';
   if (push && location.href !== url.href) history.pushState(null, '', url);
   document.title = `${PAGES[name]} · TeleBatch`;
+  $('#pageTitle').textContent = PAGES[name];
+  tip.hide();
+  $$('#side nav a').forEach(a => { if (a.getAttribute('href') === '/' + name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   $$('.tabs a').forEach(a => { if (a.getAttribute('href') === '/' + name) { a.setAttribute('aria-current', 'page'); a.scrollIntoView({block: 'nearest', inline: 'center'}); } else a.removeAttribute('aria-current'); });
   const mine = current = name + url.search;
   try {
@@ -33,10 +38,52 @@ document.addEventListener('click', e => {
   const a = e.target.closest('a[href^="/"]');
   if (!a || e.ctrlKey || e.metaKey || e.shiftKey || a.target || a.hasAttribute('download')) return;
   e.preventDefault();
+  closeSide(false);
   show(a.getAttribute('href'));
 });
-addEventListener('popstate', () => show(location.href, false));
-$('#logout').onclick = async () => { try { await api('/logout', {method: 'POST'}); } finally { location.href = '/login'; } };
+addEventListener('popstate', () => { closeSide(false); show(location.href, false); });
+const logout = async () => { try { await api('/logout', {method: 'POST'}); } finally { location.href = '/login'; } };
+$('#logout').onclick = logout;
+
+/* ── side panel: the tabs on a phone (≤980px), a <dialog> drawer ── */
+const side = $('#side'), menuButton = $('#menuButton');
+menuButton.innerHTML = icon('menu');
+side.innerHTML = `<div class="in"><div class="row between"><a class="brand" href="/queue"><span class="mark" aria-hidden="true"></span><span>TeleBatch</span></a>
+    <button class="btn ico" type="button" data-close aria-label="Close menu">${icon('x')}</button></div>
+  <nav aria-label="Sections">${Object.entries(PAGES).map(([n, t]) => `<a href="/${n}">${icon(ICONS[n])}<span>${t}</span></a>`).join('')}</nav>
+  <div class="foot"><button class="btn sm" type="button" data-logout>Log out</button></div></div>`;
+let returnFocus = true;
+function openSide() {
+  if (side.open) return;
+  returnFocus = true;
+  side.showModal();
+  menuButton.setAttribute('aria-expanded', 'true');
+  const here = $('nav a[aria-current]', side) || $('nav a', side);
+  if (here) here.focus();
+}
+function closeSide(focusBack = true) {
+  if (!side.open) return;
+  returnFocus = focusBack;
+  side.close();
+}
+side.addEventListener('close', () => {
+  menuButton.setAttribute('aria-expanded', 'false');
+  if (returnFocus && getComputedStyle(menuButton).display !== 'none') menuButton.focus();
+});
+menuButton.onclick = openSide;
+side.onclick = e => {
+  if (e.target === side) return closeSide();  // a tap on the backdrop
+  if (e.target.closest('[data-close]')) return closeSide();
+  if (e.target.closest('[data-logout]')) logout();
+};
+let swipe = null;  // drag the panel to the left to close it
+side.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') swipe = {x: e.clientX, y: e.clientY}; }, {passive: true});
+side.addEventListener('pointerup', e => {
+  if (swipe && swipe.x - e.clientX > 60 && Math.abs(e.clientY - swipe.y) < 50) closeSide();
+  swipe = null;
+}, {passive: true});
+side.addEventListener('pointercancel', () => { swipe = null; }, {passive: true});
+matchMedia('(min-width: 981px)').addEventListener('change', e => { if (e.matches) closeSide(false); });
 
 /* cursor spotlight on tiles */
 document.addEventListener('pointermove', e => {

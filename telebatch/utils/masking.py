@@ -15,8 +15,9 @@ from collections.abc import Callable
 HIDDEN = "<hidden>"
 
 _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    # user:password inside any URL
-    (re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s\"']+@", re.I), r"\1" + HIDDEN + "@"),
+    # user:password inside any URL. Tried only where a run of scheme letters
+    # starts: tried at every letter, one long line took seconds (quadratic).
+    (re.compile(r"(?<![a-z0-9+.-])([0-9+.-]*+[a-z][a-z0-9+.-]*+://)[^/@\s\"']+@", re.I), r"\1" + HIDDEN + "@"),
     # Telegram bot token
     (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"), HIDDEN),
     # TeleBatch API key (web/apikeys.py)
@@ -71,3 +72,15 @@ class Masker:
 
 
 mask = Masker()
+
+# scheme, user info (also an already masked "<hidden>@"), host, the rest
+_LINK = re.compile(r"\b((?:https?|wss?|ftp)://)(?:[^/\s\"'?#@]*@)?([^/\s\"'<>?#@]+)([^\s\"'<>]*)", re.I)
+
+
+def hide_links(text: str) -> str:
+    """https://user@host/path?token=… → https://host/…  For text that leaves the
+    dashboard (shared pages): a link can carry a key in its path or query
+    that no masking rule knows (signed links, ?token=)."""
+    if not isinstance(text, str) or not text:
+        return text
+    return _LINK.sub(lambda m: m.group(1) + m.group(2) + ("/…" if m.group(3) else ""), text)

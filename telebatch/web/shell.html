@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <meta name="tz" content="{{tz}}" data-label="{{tzlabel}}">
+<meta name="share" content="{{share}}" data-expiry="{{shareexpiry}}">
 <title>TeleBatch</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <script src="/static/js/theme.js?v={{v}}"></script>
@@ -18,7 +19,9 @@
 </defs></svg>
 <a class="skip" href="#page">Skip to content</a>
 <header class="nav">
+  <button class="btn sm ico navbtn" id="menuButton" aria-label="Menu" aria-controls="side" aria-expanded="false"></button>
   <a class="brand" href="/queue"><span class="mark" aria-hidden="true"></span><span>TeleBatch</span></a>
+  <span class="pgt" id="pageTitle"></span>
   <nav class="tabs" aria-label="Sections">
     <a href="/queue">Queue</a><a href="/library">Library</a><a href="/failed">Failed</a>
     <a href="/history">History</a><a href="/logs">Logs</a><a href="/system">System</a><a href="/settings">Settings</a>
@@ -39,6 +42,7 @@
 <main id="page" tabindex="-1"><div class="empty">Loading…</div></main>
 <div id="toasts" popover="manual" role="status" aria-live="polite"></div>
 <dialog id="dialog"></dialog>
+<dialog class="side" id="side" aria-label="Menu"></dialog>
 <dialog id="palette" aria-label="Search">
   <input class="field" id="paletteInput" type="search" placeholder="Search files and batches, or go to a page…" autocomplete="off" aria-label="Search">
   <div id="paletteList" role="listbox"></div>

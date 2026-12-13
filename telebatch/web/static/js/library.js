@@ -1,4 +1,4 @@
-import {$, $$, api, ask, copyText, debounce, esc, httpLink, icon, latest, setNumber, size, stat, toast} from './core.js';
+import {$, $$, SHARING, api, ask, copyText, debounce, esc, httpLink, icon, latest, setNumber, shareDialog, size, stat, toast} from './core.js';
 
 const PAGE = 30, ITEMS = 50;
 const hue = s => { let h = 0; for (const c of s) h = (h * 31 + c.codePointAt(0)) % 360; return h; };
@@ -10,7 +10,8 @@ export function mount(page, params) {
     <div class="tile w3 feat col between rise"><div><div class="top"><span class="label">Library</span><span class="gl">${icon('library')}</span></div>
       <div class="big grad"><span id="nB">–</span><small>batches</small></div><div class="sub" id="where">&nbsp;</div></div>
       <div class="row"><input class="field grow" id="q" type="search" placeholder="Search batches…" aria-label="Search batches" autocomplete="off">
-      <select class="field fit" id="order" aria-label="Order"><option value="name">A–Z</option><option value="new">Newest</option><option value="size">Largest</option></select></div></div>
+      <select class="field fit" id="order" aria-label="Order"><option value="name">A–Z</option><option value="new">Newest</option><option value="size">Largest</option></select>
+      ${SHARING ? `<button class="btn ico" id="share" title="Share this list" aria-label="Share this list">${icon('share')}</button>` : ''}</div></div>
     ${stat('Files', 'nI', 'video')}${stat('Locked', 'nL', 'lock')}${stat('Pages', 'nP', 'doc')}
     <div class="tile w3 h1 pager rise"><div class="grow"><div class="label">Showing</div><b id="range">–</b></div>
       <button class="btn sm" id="prev" disabled>← Prev</button><button class="btn sm" id="next" disabled>Next →</button></div>
@@ -21,7 +22,7 @@ export function mount(page, params) {
     <div class="dhead"><div class="row top-align"><div class="grow"><div class="label">Batch</div><h2 id="dName"></h2></div><button class="btn ico" id="close" aria-label="Close">${icon('x')}</button></div>
       <div class="row wrap chips" id="dChips"></div></div>
     <div class="dtools"><div class="row wrap"><button class="btn sm" data-act="rename">Rename</button><button class="btn sm" data-act="note">Note</button><button class="btn sm" data-act="lock" id="lock">Lock</button>
-      <a class="btn sm" id="export" download>Export</a><span class="grow"></span><button class="btn sm bad" data-act="delete">Delete batch</button></div>
+      <a class="btn sm" id="export" download>Export</a>${SHARING ? `<button class="btn sm" data-act="share">${icon('share')} Share</button>` : ''}<span class="grow"></span><button class="btn sm bad" data-act="delete">Delete batch</button></div>
       <div class="row"><input type="checkbox" id="all" aria-label="Select this page"><input class="field grow slim" id="vq" type="search" placeholder="Search in this batch…" aria-label="Search in this batch" autocomplete="off">
       <button class="btn sm bad" id="removeSel" disabled>Remove</button></div></div>
     <div class="dlist" id="items"></div>
@@ -96,6 +97,7 @@ export function mount(page, params) {
   const ACT = {
     async rename() { const v = await ask({title: 'Rename batch', input: true, value: open.batch.name, confirm: 'Rename'}); if (v !== null && v.trim() !== open.batch.name) { await patch({name: v}); toast('Renamed', 'ok'); } },
     async note() { const v = await ask({title: 'Note', text: 'Shown on the card, for you.', input: true, value: open.batch.note, confirm: 'Save'}); if (v !== null) { await patch({note: v}); toast('Saved', 'ok'); } },
+    share() { shareDialog({kind: 'batch', params: {id: open.id}, what: `“${open.batch.name}”`, links: true}); },
     async lock() { await patch({locked: !open.batch.locked}); toast(open.batch.locked ? 'Locked: no new files go in' : 'Unlocked', 'ok'); },
     async delete() {
       if (!await ask({title: 'Delete this batch?', text: `“${open.batch.name}” and its ${open.batch.items} entries leave the library. Files already in Telegram stay there.`, confirm: 'Delete batch', danger: true})) return;
@@ -115,6 +117,7 @@ export function mount(page, params) {
     try {
       const card = t.closest('[data-batch]'); if (card) return show(card.dataset.batch);
       if (t.closest('#close') || t.id === 'shade') return close();
+      if (t.closest('#share')) return shareDialog({kind: 'library', what: st.q ? 'these batches' : 'the library', params: {q: st.q, order: st.order}});
       const act = t.closest('[data-act]'); if (act) return await ACT[act.dataset.act]();
       const cp = t.closest('[data-copy]'); if (cp) return copyText(cp.dataset.copy, cp);
       if (t.closest('[data-remove]')) return await remove([t.closest('.vrow').dataset.id]);

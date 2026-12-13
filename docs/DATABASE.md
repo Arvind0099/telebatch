@@ -41,6 +41,7 @@ waits (`Database.OPEN_WAIT`, 25 s) and then raises `NotReady`: the dashboard ans
 | `api_keys` | keys of the batch API: name, who it acts as, the key's SHA-256 (never the key) | yes, never in a backup |
 | `api_batches` | batches sent through the API, their counts and state; open ones plus the newest 500 finished | yes, never in a backup |
 | `events` | how every file ended, newest 5,000 | – |
+| `shares` | shared links: the SHA-256 of the token, the page and its text (gzip), expiry. Expired and revoked ones are emptied at once and removed after 30 days | yes, but never in a backup |
 | `items_fts` | full-text index of titles (if SQLite has FTS5) | – |
 | `outbox`, `meta` | bookkeeping of the sync | – |
 
@@ -81,6 +82,9 @@ No migration is needed to add a setting.
 3. Pulling asks only for rows newer than the last pull.
 4. **Merging is additive.** The newer row wins; nothing is removed because one side
    doesn't have it.
+   `shares` is synced so a link outlives a restart, but it is in `PRIVATE`, so
+   `make_backup` leaves it out: a backup goes to Telegram, a shared page is nobody's
+   library, and an old backup must not bring a revoked link back.
 5. A different MongoDB (or the first one) gets the complete library once.
 6. A row deleted here whose delete is not pushed yet is not brought back by a pull
    (jobs that end during the start-up pull delete their queue rows). Rows that exist
@@ -171,7 +175,8 @@ A new **synced** table (copied to MongoDB) also needs:
 * its name in `LIBRARY` if backups should carry it and the start-up pull should bring
   it back. Tables that only matter while the bot runs stay out;
 * or its name in `PRIVATE` if the start-up pull should bring it back but a backup must
-  never carry it (`api_keys`: a backup made before a key was deleted would revive it).
+  never carry it (`api_keys`: a backup made before a key was deleted would revive it;
+  `shares` the same for a revoked link).
   `make_backup` empties these tables in its copy.
 
 A new column of a synced table: `ALTER TABLE` in a new migration, the column in

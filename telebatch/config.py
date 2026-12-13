@@ -8,8 +8,8 @@ every other problem so you fix them in one go.
 Two kinds of setting:
 * env-only: credentials, owner ids, chats, paths, MongoDB, the dashboard's
   address and password, and the security switches ALLOW_PRIVATE_URLS,
-  TRUST_PROXY, API_ENABLED and API_CORS_ORIGINS (a stolen dashboard session
-  must not weaken them). Read once;
+  TRUST_PROXY, API_ENABLED, API_CORS_ORIGINS and SHARE_LINKS (a stolen
+  dashboard session must not weaken them). Read once;
   they never change while running. Nothing used before the database opens
   can be live (DB_CHECK_ON_START: the check runs before it opens).
 * live (`TUNABLES` below): limits, timeouts, slots... The environment gives
@@ -27,6 +27,9 @@ from pathlib import Path
 
 from telebatch.core.live import Setting
 from telebatch.utils import clock
+
+# How long a shared link works: the choices of the Share dialog.
+SHARE_EXPIRY = {"1h": 3600, "24h": 86400, "7d": 7 * 86400}
 
 
 class ConfigError(Exception):
@@ -117,7 +120,9 @@ class _Reader:
         if not raw:
             return default
         try:
-            value = spec.parse(raw.upper() if spec.kind == "choice" else raw)
+            # A choice may be written in any case (info, 7D).
+            value = spec.parse(next((c for c in spec.choices if str(c).lower() == raw.lower()), raw)
+                               if spec.kind == "choice" else raw)
         except ValueError as e:
             self.problems.append(f"{spec.env}: {str(e).removeprefix(spec.label + ': ').rstrip('.')} (got {raw!r})")
             return default
@@ -174,6 +179,11 @@ class Settings:
     secret_key: str = field(default="", repr=False)
     public_url: str = ""
     trust_proxy: bool = False
+    # Shared links (/s/<token>). The switch is env-only (security: pages
+    # anyone with the link can open); the expiry and the size are live.
+    share_links: bool = True     # false hides every Share button and every /s/ link answers 404
+    share_expiry: str = "7d"     # what the Share dialog offers first: 1h, 24h or 7d
+    share_max_mb: int = 4        # one shared page (page + text, before compression)
 
     # Downloads
     fragment_connections: int = 8  # yt-dlp --concurrent-fragments
@@ -187,6 +197,7 @@ class Settings:
 
     log_level: str = "INFO"
     timezone: str = "UTC"  # for what people read; stored times are always UTC
+    dyno: str = ""         # set by Heroku (web.1): turns on the restart countdown
     demo: bool = False
     # Live settings whose environment variable was set (for the start log)
     explicit: frozenset[str] = field(default=frozenset(), repr=False)
@@ -262,8 +273,12 @@ class Settings:
             api_rate_per_minute=r.live("api_rate_per_minute"),
             api_max_open_files=r.live("api_max_open_files"),
             api_cors_origins=_origins(r),
+            share_links=r.flag("SHARE_LINKS", d.share_links),
+            share_expiry=r.live("share_expiry"),
+            share_max_mb=r.live("share_max_mb"),
             log_level=r.live("log_level"),
             timezone=_zone(r),
+            dyno=r.text("DYNO"),
             demo=demo,
             explicit=frozenset(t.env for t in TUNABLES if t.env and r.text(t.env)),
         )
@@ -359,6 +374,15 @@ TUNABLES: tuple[Setting, ...] = (
             short="Fallback clients", env="YOUTUBE_FALLBACK_CLIENTS", check=fallback_clients,
             help="yt-dlp player clients for one more try at once after such a refusal, comma-separated "
                  "(tv_samsung,web_embedded). off: no second try. Applies to the next download."),
+    # Sharing (pages as links at /s/<token>). SHARE_LINKS stays env-only.
+    Setting("share_expiry", "Shared links last", "Sharing", "choice", None, choices=tuple(SHARE_EXPIRY),
+            short="Links last", env="SHARE_EXPIRY",
+            help="What the Share dialog offers first (the log always offers 24h). Links already made "
+                 "keep their end."),
+    Setting("share_max_mb", "Largest shared page", "Sharing", "int", None, lo=1, hi=6, unit="MB",
+            short="Shared page", env="SHARE_MAX_MB",
+            help="A page and its text together, before compression. Bigger ones are refused: narrow "
+                 "the page down with its search or filters first."),
     # API (batches from programs, /api/v1). API_ENABLED and API_CORS_ORIGINS stay env-only.
     Setting("api_rate_per_minute", "API requests per minute", "API", "int", None, lo=1, hi=6000, step=10,
             short="API rate", env="API_RATE_PER_MINUTE",

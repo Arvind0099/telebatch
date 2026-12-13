@@ -34,14 +34,19 @@ SYNCED: dict[str, tuple[str, ...]] = {
     "api_batches": ("id", "key_id", "key_name", "user_id", "name", "batch_id", "quality", "forced",
                     "total", "uploaded", "existing", "failed", "cancelled", "state", "note",
                     "client_ref", "created_at", "finished_at", "updated_at"),
+    # Pages shared as links. Synced so they survive a lost disk, but never in
+    # a backup (PRIVATE, not LIBRARY): `html` and `text` are gzip + base64.
+    "shares": ("id", "kind", "title", "html", "text", "size", "created_at", "expires_at",
+               "updated_at", "deleted"),
 }
 
 # The library: what a backup carries and what two databases can merge.
 LIBRARY = ("files", "batches", "batch_items", "failures", "kv")
 
 # Synced and pulled at start, but never in a backup: a backup is a file in a
-# chat, and one made before a key was deleted would bring that key back.
-PRIVATE = ("api_keys", "api_batches")
+# chat, and one made before a key was deleted (or a link revoked) would bring
+# that key (or the shared page) back.
+PRIVATE = ("api_keys", "api_batches", "shares")
 
 _V1 = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -193,6 +198,17 @@ CREATE INDEX api_batches_key ON api_batches(key_id, created_at);
 CREATE INDEX api_batches_state ON api_batches(state, created_at);
 """ + outbox_triggers("api_keys", "api_batches")
 
+# Shared pages (web/share.py). `id` is the SHA-256 of the link's token: the
+# token itself is never stored, so no copy of the database opens a link.
+_SHARES = """
+CREATE TABLE shares (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+    html TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL, expires_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX shares_alive ON shares(deleted, expires_at);
+""" + outbox_triggers("shares")
+
 # Migration n brings a database to `PRAGMA user_version` n. Each script runs
 # in its own transaction (no BEGIN/COMMIT inside) and must stand on its own:
 # migrations are written in parallel, and a merge may put them in any order.
@@ -200,6 +216,7 @@ MIGRATIONS: list[str] = [
     _V1 + outbox_triggers(*_V1_SYNCED),  # 1: the first release (never edit)
     _QUEUE_OWNER,                         # queue.owner: rows of this process are not resumed
     _API,                                 # batch API: keys and submissions
+    _SHARES,                              # shared pages (dashboard Share)
     # Append new scripts here, one per change.
 ]
 

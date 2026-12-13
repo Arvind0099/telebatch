@@ -23,13 +23,13 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | DELETE | `/api/batches/{id}/items` | `ids` (≤ 1000) | `removed` |
 | GET | `/api/batches/{id}/export` | | the batch as a TXT file |
 | GET | `/api/search` | `?q=` | `files`, `batches` |
-| GET | `/api/failures` | `?q=&reason=&open=1&offset=&limit=` | `failures`, `total`, `summary` |
+| GET | `/api/failures` | `?q=&reason=&kind=&open=1&offset=&limit=` | `failures` (each with its `kind`), `total`, `summary` |
 | POST | `/api/failures/retry` | `ids` | `queued` |
 | DELETE | `/api/failures` | | `removed` |
 | GET | `/api/history` | `?outcome=&limit=` (≤ 1000) | `events` |
 | GET | `/api/logs` | `?since=` | `entries`, `last` |
 | GET | `/api/logs/download` | | the masked log file |
-| GET | `/api/system` | | sync, backup, users, `settings` (values in use), `shown` (as text), `changed` (keys changed live), `clock`, `database`, `api` (`enabled`, `keys`, `open`), `cookies`, `tools` |
+| GET | `/api/system` | | sync, backup, users, `settings` (values in use), `shown` (as text), `changed` (keys changed live), `clock`, `database`, `api` (`enabled`, `keys`, `open`), `cookies`, `tools`, `share` (`on`, `active`, `expiry`) |
 | GET | `/api/settings` | | `settings`: the live settings, see below |
 | PATCH | `/api/settings` | `key` and `value`, or `key` and `reset: true` | `setting`, `changed` (how many are), `clock` |
 | POST | `/api/backup` | `force` (optional) | `link`, `size`; 400 with the reason while the library file is damaged or a restore is pending (`force: true` overrides only the latter) |
@@ -50,6 +50,13 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/cookies` | | the cookie jar, see below |
 | PUT | `/api/cookies` | `text`: a Netscape `cookies.txt` (≤ 1 MB) | the same; 400 not a jar, 413 too big, 503 not saved |
 | DELETE | `/api/cookies` | | the same; 404 when none was set |
+| GET | `/api/clear` | `?what=queue\|failures\|history\|logs` | `total`, `unit`, `users` (`user_id`, `name`, `count`) |
+| POST | `/api/clear` | `what`, `user_id` (`null`: everyone; the log only for everyone) | `removed`, `who`. The queue: running files are cancelled as with `/cancel`, and files an earlier run left for `/resume` are recorded as cancelled too (an API batch of theirs is then `cancelled`) |
+| POST | `/api/share` | `kind`, `params`, `links`, `expires` (`1h`, `24h`, `7d`) | `id`, `title`, `live`, `text`, `expires_at`, `expires`, `local` |
+| GET | `/api/shares` | | `on`, `shares` (`id`, `kind`, `title`, `size`, `created_at`, `expires_at`) |
+| DELETE | `/api/shares/{id}` | | 404 when the link is not active |
+| GET | `/s/{token}` | no sign-in | a shared page |
+| GET | `/s/{token}.txt` | no sign-in, `?download=1` for a file | the same as plain text |
 
 ## New batch
 
@@ -93,8 +100,9 @@ repair at start, or null) and `rescued` (uploads kept in the rescue journal sinc
 start).
 
 Status codes: 400 bad input, 401 sign in, 403 missing header, 404 gone, 409 already
-done, 429 too many sign-in attempts, 503 starting (or the library is still loading, or a
-setting the database did not save).
+done (or sharing is off, or too many shared links), 410 a shared link that expired,
+413 a page too big to share, 429 too many sign-in attempts, 503 starting (or the library
+is still loading, or a setting the database did not save).
 
 Variables are write-only. An entry of `/api/vars` is `name`, `scope`, `declared` (by a
 plugin), `set`, `secret`, `label`, `help`, `preview` (`••••` plus the last 4 characters
@@ -121,6 +129,47 @@ variable: 400 with a message for people when the value is refused, 404
 (credentials, chats, `ALLOW_PRIVATE_URLS`, `TRUST_PROXY`, settings only the bot
 shows), 503 when it could not be stored. Then nothing was changed. `reset: true`
 goes back to the environment's value.
+
+## The Failed page's summary
+
+`summary` in `/api/failures` holds `total`, `unresolved`, `last`, `batch_count`, and:
+
+* `kinds`: every kind from `core/failkinds.py` in its fixed order, each `kind`, `label`,
+  `count` and `colour` (0–8, the chart colour `--k0`…`--k8`; `other` is 0);
+* `days`: the last 14 days of `TIMEZONE`, oldest first, each `day` (`YYYY-MM-DD`),
+  `start` (Unix seconds of its local midnight) and `count`;
+* `reasons` (`reason`, `count`, `kind`), `batches` (`batch`, `count`) and `stages`
+  (`download`, `upload`, `resume` → count).
+
+It is cached for 3 seconds and cleared whenever a failure is added, retried or cleared.
+
+## Shared links
+
+`POST /api/share` makes a read-only copy of a page *as it is now* and answers with a
+link this bot serves itself (`/s/<token>`, plus `.txt`). No outside service is used.
+
+| `kind` | `params` | Links included when `links: true` |
+|---|---|---|
+| `queue` | `run_id` (one batch) | never |
+| `library` | `q`, `order` | – |
+| `batch` | `id` | the source links, and the text version is a batch file |
+| `failures` | `q`, `reason`, `kind`, `open` | the source links |
+| `failure` | `id` | the source link; the masked command is always there, its links cut to the host without `links` |
+| `logs` | `q`, `levels` (list) | never; links in log lines are always cut to their host |
+| `history` | `q`, `outcomes` (list), `limit` | – |
+| `system` | | never |
+
+* Without `links`, every link is cut to its host (`https://cdn.example.com/…`): a
+  path or query can carry a key no masking rule knows.
+* Every value is masked (cookies, tokens, keys, the secrets of this deployment) and
+  HTML-escaped as it goes into the page. Never shared: settings values, cookies, keys,
+  user ids (people are shown by their note or role).
+* `expires` defaults to `SHARE_EXPIRY` (`24h` for the log). Only the SHA-256 of the
+  token is stored: a lost link cannot be shown again, only revoked.
+* `local` is true when the address only works on this machine or network; set
+  `PUBLIC_URL` to the address people reach the bot at.
+* A page served at `/s/` has its own content security policy: `sandbox`, no
+  connections, only its own script (by hash), no referrer, `noindex`.
 
 # Batch API for your programs
 

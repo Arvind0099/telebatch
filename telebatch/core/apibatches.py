@@ -201,6 +201,19 @@ class ApiBatches:
         if await self.tables.finish(run.tag, state, note):
             LOG.info("API batch %s is %s", run.tag, state)
 
+    async def settle(self, tags: set[str]) -> None:
+        """API batches whose saved files were cleared on the dashboard (each
+        counted as cancelled): over once every file is counted and no Run
+        holds any. Only these: a batch being submitted right now has its row
+        before its Run, so a sweep over every open row could end it."""
+        for tag in tags:
+            row = await self.tables.batch(tag)
+            if row is None or row["state"] != OPEN or self.scheduler.run_for_tag(tag) or settled(row) < row["total"]:
+                continue
+            state = "cancelled" if row["cancelled"] else "done"
+            if await self.tables.finish(tag, state):
+                LOG.info("API batch %s is %s (its saved files were cleared)", tag, state)
+
     async def reconcile(self) -> None:
         """At start, after the resume step: settle what was decided while the
         bot was down. An open submission without a Run is over if every

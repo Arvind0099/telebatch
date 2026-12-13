@@ -1,4 +1,4 @@
-import {$, TZ_LABEL, api, debounce, esc, latest, setNumber, stat, when} from './core.js';
+import {$, SHARING, TZ_LABEL, api, clearDialog, debounce, esc, icon, latest, setNumber, shareDialog, stat, toast, when} from './core.js';
 
 const CLS = {uploaded: 'ok', existing: 'info', failed: 'bad', cancelled: 'warn'};
 const LABEL = {uploaded: 'Uploaded', existing: 'Known', failed: 'Failed', cancelled: 'Cancelled'};
@@ -7,7 +7,8 @@ const SHOWN = 400;
 export function mount(page) {
   page.innerHTML = `
   <section class="bento" aria-label="History">
-    <div class="tile feat col between rise"><div><div class="label">History</div><div class="big"><span id="nAll">0</span><small>events</small></div></div><div class="sub" id="span">How every file ended.</div></div>
+    <div class="tile feat col between rise"><div><div class="label">History</div><div class="big"><span id="nAll">0</span><small>events</small></div><div class="sub" id="span">How every file ended.</div></div>
+      <div class="row wrap">${SHARING ? `<button class="btn sm" id="share">${icon('share')} Share</button>` : ''}<button class="btn sm bad" id="clear">${icon('trash')} Clear…</button></div></div>
     ${stat('Uploaded', 'nuploaded', 'check', 'color:var(--ok)')}${stat('Known', 'nexisting', 'db', 'color:var(--info)')}${stat('Failed', 'nfailed', 'alert', 'color:var(--bad)')}${stat('Cancelled', 'ncancelled', 'stop', 'color:var(--warn)')}
     <div class="tile w4 h1 row wrap rise"><input class="field grow" id="q" type="search" placeholder="Filter by title, batch or reason…" aria-label="Filter" autocomplete="off">
       <select class="field fit" id="limit" aria-label="How many"><option value="200">Last 200</option><option value="1000">Last 1,000</option></select>
@@ -33,7 +34,11 @@ export function mount(page) {
   });
   el('q').oninput = debounce(draw, 120);
   el('limit').onchange = load;
-  page.onclick = e => {
+  page.onclick = async e => {
+    try {
+      if (e.target.closest('#share')) return shareDialog({kind: 'history', what: 'the history', params: {q: el('q').value.trim(), outcomes: [...on], limit: Number(el('limit').value)}});
+      if (e.target.closest('#clear')) { if (await clearDialog({what: 'history', title: 'the history', note: 'Only this list: the library and the failure log stay.'}) !== null) load(); return; }
+    } catch (err) { return toast(err.message, 'bad'); }
     const c = e.target.closest('[data-o]'); if (!c) return;
     const now = c.getAttribute('aria-pressed') !== 'true';
     c.setAttribute('aria-pressed', now); now ? on.add(c.dataset.o) : on.delete(c.dataset.o); draw();

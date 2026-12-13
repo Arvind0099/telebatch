@@ -62,7 +62,13 @@ const PATHS = {
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-4 3-6 6-6s6 2 6 6M16 5a3.5 3.5 0 0 1 0 6.5M18 14.5c2 .8 3 2.7 3 5.5"/>',
   palette: '<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 2-2s-.6-1.6-.6-2.6c0-1 .8-1.9 2-1.9H18a3 3 0 0 0 3-3c0-4.7-4-8.5-9-8.5z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="15" cy="7.5" r="1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', copy: '<rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
-  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>', menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M4.2 6l2.6 1.5M17.2 16.5l2.6 1.5M4.2 18l2.6-1.5M17.2 7.5L19.8 6"/><circle cx="12" cy="12" r="7"/>',
+  share: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.9l7.6-3.8M8.2 13.1l7.6 3.8"/>',
+  logs: '<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>', link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>', net: '<path d="M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4"/>',
+  disk: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 14h18M16.5 16.5h.01"/>', restart: '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/>',
+  sliders: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
 };
 export const icon = name => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name] || ''}</svg>`;
 
@@ -115,6 +121,7 @@ export function ask({title, text = '', label = '', value = '', type = 'text', co
     ${input ? `<input class="field" name="v" type="${type}" value="${esc(value)}" placeholder="${esc(label)}" autocomplete="off">` : ''}
     <div class="acts"><button class="btn" type="button" data-no>Cancel</button>
     <button class="btn ${danger ? 'bad' : 'pri'}" value="yes">${esc(confirm)}</button></div></form>`;
+  dlg.onclick = dlg.onsubmit = null;  // left by shareDialog
   return new Promise(resolve => {
     $('[data-no]', dlg).onclick = () => dlg.close('no');
     dlg.onclose = () => resolve(dlg.returnValue !== 'yes' ? null : html ? $('form', dlg) : input ? $('input', dlg).value : true);
@@ -182,3 +189,101 @@ export function syncList(box, items, key, create, update) {
 }
 
 export const stat = (label, id, ic, style = '') => `<div class="tile w1 h1 stat rise"><div class="top"><span class="label">${label}</span><span class="gl">${icon(ic)}</span></div><div class="big" id="${id}" style="${style}">–</div></div>`;
+
+
+/* Where a file is in the pipeline. The server sends state and phase; this is
+   the one place that turns them into a stage (shared pages do the same in
+   web/share.py: job_stage). */
+export const STAGES = ['queued', 'preparing', 'downloading', 'processing', 'retrying', 'waiting', 'uploading'];
+export const STAGE_LABEL = {queued: 'Queued', preparing: 'Preparing', downloading: 'Downloading', processing: 'Processing',
+  retrying: 'Retrying', waiting: 'Waiting for upload', uploading: 'Uploading'};
+export function stageOf(j) {
+  if (j.stage && STAGE_LABEL[j.stage]) return j.stage;
+  const phase = (j.phase || '').toLowerCase();
+  if (j.state === 'queued') return 'queued';
+  if (j.state === 'ready') return 'waiting';
+  if (j.state === 'uploading') return phase.startsWith('splitting') ? 'processing' : phase.startsWith('waiting') ? 'retrying' : 'uploading';
+  if (j.state !== 'downloading') return 'queued';
+  if (phase.startsWith('retrying')) return 'retrying';
+  if (phase.startsWith('processing')) return 'processing';
+  return phase.startsWith('downloading') && (j.done > 0 || j.percent > 0) ? 'downloading' : 'preparing';
+}
+
+/* Shared links: on unless SHARE_LINKS=false; how long they live by default. */
+const shareTag = document.querySelector('meta[name="share"]');
+export const SHARING = !shareTag || shareTag.content !== 'off';
+const SHARE_DEFAULT = (shareTag && shareTag.dataset.expiry) || '7d';
+const EXPIRY = {'1h': '1 hour', '24h': '24 hours', '7d': '7 days'};
+
+/* Readonly fields select themselves; [data-copytext] buttons copy their text. */
+document.addEventListener('focusin', e => { if (e.target.matches && e.target.matches('input.field[readonly]')) e.target.select(); });
+document.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('[data-copytext]');
+  if (b) copyText(b.dataset.copytext, b);
+});
+
+/* Share a page as a link this bot serves itself (/s/…). what: shown in the
+   title; links: offer to include source links. */
+export function shareDialog({kind, params = {}, what = 'this page', links = false}) {
+  if (!SHARING) { toast('Shared links are switched off (SHARE_LINKS).', 'bad'); return; }
+  const dlg = $('#dialog'), mine = {};
+  dlg._owner = mine;
+  const expiry = kind === 'logs' ? '24h' : SHARE_DEFAULT;
+  dlg.innerHTML = `<form method="dialog" class="share"><h3>Share ${esc(what)}</h3>
+    <p>A read-only copy, as it is now, served by this bot. Anyone with the link can open it until it expires; revoke it any time on the System page. Secrets are masked and links are cut to their host${links ? ' unless you include them' : ''}.</p>
+    <span class="label">Expires after</span>
+    <div class="seg3" role="radiogroup" aria-label="Expires after">${Object.entries(EXPIRY).map(([v, t]) => `<label><input type="radio" name="exp" value="${v}" ${v === expiry ? 'checked' : ''}><span>${t}</span></label>`).join('')}</div>
+    ${links ? '<label class="check"><input type="checkbox" name="links"> Include the source links (they can carry keys)</label>' : ''}
+    <div class="acts"><button class="btn" type="button" data-no>Cancel</button><button class="btn pri" data-go>${icon('share')} Create link</button></div></form>`;
+  dlg.returnValue = '';
+  dlg.onclick = e => { if (e.target.closest('[data-no]')) dlg.close(); };
+  dlg.onclose = () => { if (!dlg.open && dlg._owner === mine) { dlg.onclick = dlg.onsubmit = null; dlg._owner = null; } };
+  dlg.onsubmit = async e => {
+    e.preventDefault();
+    const form = e.target, go = $('[data-go]', form);
+    go.disabled = true; go.innerHTML = '<span class="spin"></span> Making the page…';
+    try {
+      const r = await api('/api/share', {method: 'POST', body: {kind, params, expires: form.elements.exp.value, links: !!(form.elements.links && form.elements.links.checked)}});
+      if (dlg._owner !== mine || !dlg.open) { toast('Link made: it is listed on the System page.', 'ok'); return; }
+      dlg.onsubmit = ev => ev.preventDefault();  // one link per dialog
+      const field = (label, url) => `<span class="label">${label}</span><div class="linkbox"><input class="field slim" readonly value="${esc(url)}" aria-label="${label}">
+        <button class="btn sm ico" type="button" data-copytext="${esc(url)}" title="Copy" aria-label="Copy">${icon('copy')}</button>
+        <a class="btn sm ico" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="Open" aria-label="Open">${icon('link')}</a></div>`;
+      dlg.innerHTML = `<form method="dialog" class="share"><h3>Link ready</h3>
+        <p>${esc(r.title)} · expires ${esc(fullTime(r.expires_at))}</p>
+        ${field('Page', r.live)}${field('Plain text', r.text)}
+        ${r.local ? '<div class="note">This address only works on this machine or network. Set PUBLIC_URL to the address people reach the bot at.</div>' : ''}
+        <div class="acts"><button class="btn pri" type="button" data-no>Done</button></div></form>`;
+      const first = $('input', dlg); if (first) first.focus();
+    } catch (err) {
+      toast(err.message, 'bad');
+      if (dlg._owner === mine && go.isConnected) { go.disabled = false; go.innerHTML = `${icon('share')} Create link`; }
+    }
+  };
+  dlg.showModal();
+  const checked = $('input[name=exp]:checked', dlg); if (checked) checked.focus();
+}
+
+/* Clear a list for one user or for everyone; the log only for everyone.
+   Resolves to the number removed, or null. */
+export async function clearDialog({what, title, note = ''}) {
+  const d = await api('/api/clear?what=' + what);
+  if (what === 'logs') {
+    if (!d.total) { toast('The log is already empty.'); return null; }
+    if (!await ask({title: `Clear ${title}?`, text: `${size(d.total)} of log lines go, for everyone. ${note}`.trim(), confirm: 'Clear', danger: true})) return null;
+    const r = await api('/api/clear', {method: 'POST', body: {what}});
+    toast(`Cleared ${size(r.removed)}`, 'ok');
+    return r.removed;
+  }
+  if (!d.total) { toast('Nothing to clear.'); return null; }
+  const unit = what === 'history' ? 'events' : 'files';
+  const choice = (value, name, count, on) => `<label><input type="radio" name="who" value="${esc(value)}" ${on ? 'checked' : ''}><span class="grow">${esc(name)}</span><span class="n">${count.toLocaleString()}</span></label>`;
+  const form = await ask({title: `Clear ${title}`, confirm: 'Clear', danger: true, html: `
+    ${note ? `<p>${esc(note)}</p>` : ''}<span class="label">Whose ${unit}</span>
+    <div class="pick">${choice('all', 'Everyone', d.total, true)}${d.users.map(u => choice(u.user_id, u.name, u.count, false)).join('')}</div>`});
+  if (!form) return null;
+  const who = form.elements.who.value;
+  const r = await api('/api/clear', {method: 'POST', body: {what, user_id: who === 'all' ? null : who}});
+  toast(`${r.removed.toLocaleString()} cleared (${r.who})`, 'ok');
+  return r.removed;
+}

@@ -36,7 +36,7 @@ from telebatch.utils import clock, masking
 from telebatch.utils.aio import in_thread
 from telebatch.utils.cache import TTLCache
 from telebatch.utils.net import make_session
-from telebatch.utils.system import snapshot
+from telebatch.utils.system import dyno_clock, platform_started, snapshot
 from telebatch.utils.text import clip
 from telebatch.web.apikeys import ApiKeys
 
@@ -415,8 +415,14 @@ class App:
             LOG.warning("Could not tell %s about the wait: %s", user_id, type(e).__name__)
 
     async def system(self) -> dict:
-        return await self._system.get_or("s", lambda: asyncio.to_thread(
-            snapshot, self.settings.data_dir, self.settings.db_path))
+        settings = self.settings
+
+        def look() -> dict:
+            info = snapshot(settings.data_dir, settings.db_path, settings.work_dir)
+            # Only where the platform says it restarts daily (DYNO, Heroku).
+            info["restart"] = dyno_clock(platform_started(), settings.dyno, settings.auto_resume) if settings.dyno else None
+            return info
+        return await self._system.get_or("s", lambda: asyncio.to_thread(look))
 
     async def backup_refusal(self, force: bool = False) -> str:
         """Why a backup must not be made now, or "". The pinned backup is what
@@ -458,6 +464,13 @@ class App:
         paused = ""
         while True:
             await asyncio.sleep(600)
+            try:
+                if not self.db.damaged:  # a damaged file is repaired at the next start; no error every 10 min
+                    expired, gone = await self.store.shares_housekeeping()
+                    if expired or gone:
+                        LOG.info("Shared links: %d expired, %d old ones forgotten", expired, gone)
+            except Exception:
+                LOG.exception("Housekeeping of shared links failed")
             try:
                 last = (await self.store.get("backup:last", {})).get("ts", 0)
                 hours = self.settings.backup_hours

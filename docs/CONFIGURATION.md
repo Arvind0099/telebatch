@@ -27,7 +27,7 @@ page. The environment variable is then only the **default**:
 
 Everything else is **env-only**: Telegram credentials, owner and sudo ids, the
 chats, folders, MongoDB, the dashboard's address, password and secret,
-`TRUST_PROXY`, `ALLOW_PRIVATE_URLS`, `API_ENABLED` and `API_CORS_ORIGINS`. They are read once at start; changing
+`TRUST_PROXY`, `ALLOW_PRIVATE_URLS`, `API_ENABLED`, `API_CORS_ORIGINS` and `SHARE_LINKS`. They are read once at start; changing
 them at runtime would mean a new Telegram session, a new database or a new
 security boundary, and none of them is ever shown on the dashboard.
 `DB_CHECK_ON_START` is env-only too: it is used before the database (where live
@@ -109,8 +109,11 @@ and `/control` accept.
 | `ADMIN_USER` | `admin` | |
 | `SECRET_KEY` | derived | signs the sessions. Changing it (or the password) signs everybody out |
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | |
-| `PUBLIC_URL` | – | shown as a button in `/start` |
+| `PUBLIC_URL` | – | shown as a button in `/start`, and the address in shared links (without it: the address the dashboard was opened at) |
 | `TRUST_PROXY` | false | `true` behind a proxy **you** control: the visitor's address and HTTPS are then taken from its headers |
+| `SHARE_LINKS` | true | env-only · pages can be shared as links this bot serves (`/s/…`). `false` hides every Share button and makes every link answer 404 |
+| `SHARE_EXPIRY` | `7d` | **live** (group *Sharing*) · what the Share dialog offers first: `1h`, `24h` or `7d` (the log: always `24h` first). Links already made keep their end |
+| `SHARE_MAX_MB` | 4 | **live** (group *Sharing*) · largest shared page, 1–6. All shared links together are kept under 32 MB (compressed) and 200 links |
 
 ## API for your programs
 
@@ -144,6 +147,7 @@ The first two are **live** (group *YouTube*); `DENO_DIR` belongs to the containe
 | `LOG_LEVEL` | `INFO` | **live** · `DEBUG`, `INFO`, `WARNING`, `ERROR`. The environment's level applies until the database is open |
 | `TIMEZONE` | `TZ`, else `UTC` | **live** · the zone of every time people read: log lines, the dashboard, bot messages, file names. A tz database name such as `Asia/Kolkata`, `Europe/Berlin`, `America/New_York`; abbreviations like `IST` are refused (ambiguous). Stored times stay UTC, so changing it changes no data |
 | `UPDATE_YTDLP` | `true` | container only: update yt-dlp on every start |
+| `DYNO` | – | set by Heroku itself (`web.1`). Turns on the countdown to the next daily platform restart (24 h to 24 h 216 min after the dyno started) on the System and Queue pages and in `/stats` |
 
 ## Missing pieces
 

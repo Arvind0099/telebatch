@@ -17,6 +17,7 @@ from aiohttp import web
 
 from telebatch import cookies
 from telebatch.bot.views import QUALITIES
+from telebatch.core import failkinds
 from telebatch.core.apibatches import ApiError
 from telebatch.core.batchfile import clean_name, dump_batch, parse_batch
 from telebatch.core.live import NOT_SAVED
@@ -300,8 +301,12 @@ async def search(request: web.Request) -> web.Response:
 async def failures(request: web.Request) -> web.Response:
     app = app_of(request)
     offset, limit = number(request, "offset", 0, 0, 10**9), number(request, "limit", 25, 1, 100)
+    kind = request.query.get("kind", "")
     rows, total = await app.store.failures_page(request.query.get("q", "").strip(), request.query.get("reason", ""),
-                                                offset, limit, request.query.get("open") == "1")
+                                                offset, limit, request.query.get("open") == "1",
+                                                kind if kind in failkinds.KINDS else "")
+    for row in rows:
+        row["kind"] = failkinds.kind(row["reason"], row["stage"])
     return ok(failures=rows, total=total, offset=offset, limit=limit, summary=await app.store.failure_summary())
 
 
@@ -341,12 +346,13 @@ async def logs_download(request: web.Request) -> web.Response:
 
 async def system(request: web.Request) -> web.Response:
     app, s = app_of(request), app_of(request).settings
-    info, totals, sync, last, users, database = await asyncio.gather(
+    info, totals, sync, last, users, database, shares = await asyncio.gather(
         app.system(), app.store.totals(), app.sync.status(), app.store.get("backup:last", {}), app.access.users(),
-        app.store.library_state())
+        app.store.library_state(), app.store.shares_count())
     web_settings = app.live.describe(web_only=True)
     return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last, clock=clock.describe(),
               database=database,
+              share={"on": s.share_links, "active": shares, "expiry": s.share_expiry},
               users=[{"id": uid, "note": note} for uid, note in users.items()],
               api=await app.apibatches.summary(),
               sources=[src.name for src in app.sources.sources], cookies=await app.cookies.describe(),

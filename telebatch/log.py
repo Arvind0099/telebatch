@@ -78,6 +78,34 @@ class LogSystem:
             logging.getLogger(noisy).setLevel(logging.WARNING)
         self._listener.start()
 
+    def files(self) -> list[Path]:
+        return [p for p in (self.path, self.path.with_name(self.path.name + ".1")) if p.exists()]
+
+    def size(self) -> int:
+        """Bytes in the log file and its rotated copy. Blocking."""
+        return sum(p.stat().st_size for p in self.files())
+
+    def clear(self) -> int:
+        """Empty the log file, drop the rotated copy and the dashboard's
+        lines; returns the bytes removed. Blocking: call it in a thread.
+        Under the file handler's lock, so the writer thread can't add a line
+        in between. The ring's numbering goes on (the Logs page asks for
+        lines after the last number it saw)."""
+        handler = self._file
+        handler.acquire()
+        try:
+            removed = self.size()
+            if handler.stream:
+                handler.stream.seek(0)
+                handler.stream.truncate()
+            else:
+                self.path.write_bytes(b"")
+            self.path.with_name(self.path.name + ".1").unlink(missing_ok=True)
+            self.ring.entries.clear()
+        finally:
+            handler.release()
+        return removed
+
     def stop(self) -> None:
         logging.getLogger().removeHandler(self._queue_handler)
         self._listener.stop()

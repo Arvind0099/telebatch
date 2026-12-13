@@ -14,14 +14,14 @@ from telebatch.core.errors import JobError
 from telebatch.db.sqlite import NotReady
 from telebatch.db.store import StoreError
 from telebatch.utils import clock
-from telebatch.web import api, apiv1
+from telebatch.web import api, apiv1, clear, share
 from telebatch.web.security import COOKIE, HEADERS, TTL, Sessions, client_address, is_https, same
 
 LOG = logging.getLogger("telebatch.web")
 
 HERE = Path(__file__).parent
 PAGES = ("queue", "library", "failed", "history", "logs", "system", "settings")
-OPEN = ("/health", "/login", "/static/")
+OPEN = ("/health", "/login", "/static/", "/s/")  # /s/: shared pages, for anyone with the link
 
 
 class WebServer:
@@ -57,6 +57,8 @@ class WebServer:
             r.add_static("/static/", HERE / "static", append_version=False)
             apiv1.register(r)  # /api/v1/…: programs with a key (API_ENABLED is checked per request)
             api.register(r)
+            clear.register(r)
+            share.register(r, self.app.settings)
         return server
 
     async def start(self) -> None:
@@ -97,7 +99,11 @@ class WebServer:
             LOG.exception("%s %s failed", request.method, request.path)
             response = api.fail("Something went wrong. The details are in the log.", 500)
         if not response.prepared:
-            response.headers.update(HEADERS)
+            if request.path.startswith("/s/"):  # a shared page brings its own, stricter policy
+                for name, value in HEADERS.items():
+                    response.headers.setdefault(name, value)
+            else:
+                response.headers.update(HEADERS)
             if request.path.startswith("/static/"):
                 # With a version in the address: keep it. Without (modules
                 # importing each other): ask every time, usually a 304.
@@ -137,6 +143,8 @@ class WebServer:
     async def shell(self, request: web.Request) -> web.Response:
         # The zone per request: the browser formats every time in it.
         page = self._shell.replace("{{tz}}", escape(clock.name())).replace("{{tzlabel}}", escape(clock.label()))
+        page = page.replace("{{share}}", "on" if self.app.settings.share_links else "off").replace(
+            "{{shareexpiry}}", escape(self.app.settings.share_expiry))
         return web.Response(text=page, content_type="text/html")
 
     async def login_page(self, request: web.Request) -> web.Response:
