@@ -187,6 +187,18 @@ class SchedulerTest(CoreTest):
             self.assertEqual(totals["uploaded"], len(core.storage.uploaded))
             await self.assert_nothing_left(core)
 
+    async def test_cancel_ends_the_batch_even_when_the_database_fails(self):
+        async with self.core(source=FakeSource(delay=2)) as core:
+            run = await core.scheduler.submit(1, "A", links(*[f"v{i}" for i in range(5)]))
+
+            async def broken(jobs):
+                raise RuntimeError("disk I/O error")
+            core.store.jobs_cancelled = broken
+            with self.assertLogs("telebatch.scheduler", "ERROR"):
+                self.assertEqual(await core.scheduler.cancel_run(run.id), 5)
+            await self.wait_for(lambda: run in core.done)
+            self.assertNotIn(run.id, core.scheduler.runs, "the batch is over, not open for good")
+
     async def test_cancel_one_job_in_each_state(self):
         async with self.core(source=FakeSource(delay=0.1), heavy_slots=1, upload_slots=1) as core:
             run = await core.scheduler.submit(1, "A", links("a", "b", "c"))

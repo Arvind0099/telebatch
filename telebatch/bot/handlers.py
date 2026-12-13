@@ -146,9 +146,19 @@ async def start(app, message, args) -> None:
     if level is Level.NOBODY:
         await message.reply_text(no_access(message.from_user.id))
         return
-    buttons = [[("📊 Dashboard", app.settings.public_url)]] if app.settings.public_url else []
-    await message.reply_text(f"👋 Hi <b>{escape(message.from_user.first_name or '')}</b>!\n\n{help_text(level)}",
-                             reply_markup=keyboard(buttons) if buttons else None)
+    text = f"👋 Hi <b>{escape(message.from_user.first_name or '')}</b>!\n\n{help_text(level)}"
+    url = app.settings.public_url
+    if not (url.startswith(("https://", "http://")) and app.settings.dashboard_enabled):
+        await message.reply_text(text)
+        return
+    try:
+        await message.reply_text(text, reply_markup=keyboard([[("📊 Dashboard", url)]]))
+    except Exception as e:  # noqa: BLE001 - Pyrogram's error classes are not imported here
+        if type(e).__name__ != "ButtonUrlInvalid" and "BUTTON_URL_INVALID" not in str(e):
+            raise
+        # PUBLIC_URL is no address Telegram accepts as a button (localhost, an IP): help without it
+        LOG.warning("Telegram refused PUBLIC_URL as a button; /start goes without it")
+        await message.reply_text(text)
 
 
 @command("help", "What I can do", Level.USER)

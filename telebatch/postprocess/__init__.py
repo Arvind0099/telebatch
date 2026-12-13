@@ -178,6 +178,11 @@ class Pipeline:
                     ctx.fetched = _inside(result, ctx.work_dir)
             except Skipped as e:
                 LOG.info("%s: %s left as it is (%s)", processor.name, ctx.job.title, e)
+            except TimeoutError:
+                # Work in a thread can't be stopped: it may still finish (and replace the
+                # file in place) after this. Say so instead of "uploaded without it".
+                LOG.error("%s did not finish on %s in time; it is uploaded as the file is now", processor.name,
+                          ctx.job.title)
             except Exception as e:  # CancelledError is no Exception: it goes through
                 LOG.error("%s failed on %s; it is uploaded without it: %s", processor.name, ctx.job.title,
                           mask(f"{type(e).__name__}: {e}"))

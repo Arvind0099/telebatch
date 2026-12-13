@@ -131,6 +131,9 @@ class App:
             from telebatch.bot import client
             self.client = client.make_client(self.settings)
             await self.client.start()
+            # Handlers at once: until `ready`, every dispatcher answers "starting"
+            # instead of Telegram's updates of a long boot (restore, repair) being lost.
+            client.register(self)
             await client.check_storage(self)
             self.storage = TelegramStorage(self.client, self.settings, self.user_options)
 
@@ -164,7 +167,6 @@ class App:
             self.reporter = Reporter(self)
             self.scheduler.on_finished.append(self.reporter.finished)
             self.reporter.start()
-            client.register(self)
             await client.publish_commands(self)
         self.ready = True
         LOG.info("Ready")
@@ -339,6 +341,8 @@ class App:
         """Every step on its own: one that fails doesn't keep the rest."""
         self.ready = False
         LOG.info("Stopping")
+        if self.web:
+            self.web.closing.set()  # end the event streams before the database closes under them
         for task in [*self._jobs, *self.deliveries.values()]:
             task.cancel()
         await asyncio.gather(*self._jobs, *self.deliveries.values(), return_exceptions=True)
@@ -499,6 +503,7 @@ class App:
         """Automatic backup and housekeeping. Checks often, so a bot that is
         restarted every day still backs up on time."""
         paused = ""
+        cleaned = 0.0
         while True:
             await asyncio.sleep(600)
             try:
@@ -508,6 +513,14 @@ class App:
                         LOG.info("Shared links: %d expired, %d old ones forgotten", expired, gone)
             except Exception:
                 LOG.exception("Housekeeping of shared links failed")
+            try:
+                # Its own clock, not the backup's: KEEP_EVENTS / KEEP_FAILURES / KEEP_API_BATCHES
+                # must hold with backups off or paused too (requests aggregate over `failures`).
+                if not self.db.damaged and time.time() - cleaned >= 24 * 3600:
+                    await self.store.housekeeping()
+                    cleaned = time.time()
+            except Exception:
+                LOG.exception("Housekeeping failed")
             try:
                 last = (await self.store.get("backup:last", {})).get("ts", 0)
                 hours = self.settings.backup_hours
@@ -519,7 +532,6 @@ class App:
                         paused = refusal
                         continue
                     paused = ""
-                    await self.store.housekeeping()
                     await self.backup()
             except Exception:
                 LOG.exception("Automatic backup failed")

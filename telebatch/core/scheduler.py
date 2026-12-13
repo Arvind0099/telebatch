@@ -405,7 +405,23 @@ class Scheduler:
                 busy[lane] += 1
                 self._start(job, self._downloading, self._download_worker(job))
 
+    def _drop_ended_ready(self) -> None:
+        """Files cancelled while they waited for an upload slot give their
+        READY_LIMIT places back now, not when a slot reaches them (as
+        `_to_process` does with drop_ended). Their files were cleaned by _cancel."""
+        for user_id in list(self._ready):
+            line = self._ready[user_id]
+            kept = deque(entry for entry in line if entry[0].outcome is None)
+            if len(kept) == len(line):
+                continue
+            self._ready_count -= len(line) - len(kept)
+            if kept:
+                self._ready[user_id] = kept  # an existing key keeps its turn
+            else:
+                del self._ready[user_id]
+
     def _fill_uploads(self) -> None:
+        self._drop_ended_ready()
         while len(self._uploading) < self.settings.upload_slots and self._ready and not self._stopping:
             user_id, line = next(iter(self._ready.items()))
             job, fetched, source = line.popleft()
@@ -897,8 +913,11 @@ class Scheduler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if closed:
-            await self.store.jobs_cancelled(closed)
-            await asyncio.gather(*(self._clean(j) for j in closed if j.id in started))
+            try:  # like _settle: a database error must not leave the batch open for good
+                await self.store.jobs_cancelled(closed)
+            except Exception:
+                LOG.exception("Could not record %d cancelled file(s)", len(closed))
+            await asyncio.gather(*(self._clean(j) for j in closed if j.id in started), return_exceptions=True)
         self._recorded(closed)
         return len(closed)
 

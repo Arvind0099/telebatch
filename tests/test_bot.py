@@ -703,6 +703,26 @@ class BotTest(CoreTest):
         await reporter.finished(run)
         self.assertEqual((self.client.replies, message.edits), ([message], []), "a deleted card is never sent again")
 
+    async def test_start_dashboard_button(self):
+        def public(url):
+            self.app.settings = Runtime(replace(self.app.settings.env, public_url=url, admin_password="pw"),
+                                        self.app.settings.live)
+        public("bot.example")
+        self.assertIsNone((await self.say("/start", USER)).markup, "no http(s): no button")
+
+        class Refusing(Message):
+            async def reply_text(self, text, reply_markup=None):
+                if reply_markup is not None:  # what Telegram says to an IP or localhost
+                    raise type("ButtonUrlInvalid", (Exception,), {})()
+                return await super().reply_text(text)
+        public("http://203.0.113.5:8080")
+        await handlers.start(self.app, Refusing(self.client, "/start", USER), "")
+        self.assertIn("Hi", self.client.replies[-1].text, "the help still arrives")
+        self.assertIsNone(self.client.replies[-1].markup)
+        public("https://bot.example")
+        markup = (await self.say("/start", USER)).markup
+        self.assertEqual([b.url for row in markup.inline_keyboard for b in row], ["https://bot.example"])
+
     async def test_failure_card_buttons(self):
         run, _ = await self.failing_run(9)
         reporter, fails = self.app.reporter, self.app.reporter._fails[run.id]
