@@ -345,6 +345,46 @@ class WebTest(CoreTest):
         await self.call("POST", f"/api/runs/{run['id']}/cancel", status=404)
         await self.quiet()
 
+    async def test_remaining_files_and_time_left(self):
+        await self.login()
+        self.gate.clear()
+        run = await self.submit("Big <one>", *[f"d{i}.pdf" for i in range(70)], *[f"v{i}.mp4" for i in range(5)])
+        await self.wait_for(lambda: len(self.app.scheduler._downloading) == 6)
+        await self.wait_for(lambda: len(set(self.served)) >= 6)  # every one in its source: "preparing" before that
+        base = f"/api/runs/{run['id']}/remaining"
+        page = await self.call("GET", base)
+        self.assertEqual((page["total"], page["offset"], page["limit"], len(page["files"])), (75, 0, 50, 50))
+        self.assertEqual((page["name"], page["counts"]), ("Big <one>", {"heavy": 5, "light": 70}))
+        self.assertEqual([f["position"] for f in page["files"]][:3], [1, 2, 3], "in the order of the batch")
+        first = page["files"][0]
+        self.assertEqual(set(first), {"id", "position", "title", "lane", "quality", "state", "stage"}, "no links")
+        self.assertEqual((first["title"], first["lane"], first["state"], first["stage"]), ("d0.pdf", "light", "downloading", "downloading"))
+        self.assertEqual(page["files"][-1]["stage"], "queued")
+        self.assertNotIn(self.files, json.dumps(page))
+        self.assertEqual(len((await self.call("GET", base + "?offset=50"))["files"]), 25)
+        videos = await self.call("GET", base + "?lane=heavy")
+        self.assertEqual((videos["total"], [f["title"] for f in videos["files"]][:2], videos["counts"]),
+                         (5, ["v0.mp4", "v1.mp4"], {"heavy": 5, "light": 70}))
+        self.assertEqual((await self.call("GET", base + "?q=D1"))["total"], 11, "d1, d10 … d19")
+        self.assertEqual((await self.call("GET", base + "?q=d1&lane=heavy"))["total"], 0)
+        self.assertEqual((await self.call("GET", base + "?q=%3Cone%3E&limit=500"))["limit"], 200, "the batch name counts")
+        self.assertEqual((await self.call("GET", base + "?limit=0&offset=-3"))["files"][0]["position"], 1)
+        await self.call("POST", f"/api/jobs/{page['files'][-1]['id']}/cancel")
+        self.assertEqual((await self.call("GET", base))["total"], 74)
+        status = await self.call("GET", "/api/status")
+        live = status["runs"][0]
+        self.assertEqual((live["left"], live["eta"], live["eta_rough"]), ({"total": 74, "heavy": 5, "light": 69}, None, True))
+        self.assertEqual(status["estimate"], {"eta": None, "rough": True, "left": {"total": 74, "heavy": 5, "light": 69}})
+        job = next(j for j in live["jobs"] if j["state"] == "downloading")
+        self.assertEqual((job["stage"], job["part"], job["parts"]), ("downloading", 0, 0))
+        self.app.scheduler.measure(time.monotonic())
+        self.assertEqual((await self.call("GET", "/api/status"))["estimate"]["eta"], None, "nothing moved yet")
+        await self.call("POST", f"/api/runs/{run['id']}/cancel")
+        await self.quiet()
+        self.assertIn("not running", (await self.call("GET", base, status=404))["error"])
+        status = await self.call("GET", "/api/status")
+        self.assertEqual(status["estimate"], {"eta": 0, "rough": False, "left": {"total": 0, "heavy": 0, "light": 0}})
+
     async def test_live_stream(self):
         await self.login()
         async with self.http.get(self.base + "/api/stream") as r:

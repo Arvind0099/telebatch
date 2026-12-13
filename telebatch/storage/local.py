@@ -18,7 +18,7 @@ class LocalStorage:
         self._ids = itertools.count(1)
 
     async def upload(self, job: Job, fetched: Fetched, work_dir: Path) -> list[Part]:
-        job.progress.start("Uploading")
+        job.progress.start("Uploading", stage="uploading", part=1, parts=1)
         number = next(self._ids)
         target = self.folder / "files" / job.file_id[:8] / fetched.path.name
         await asyncio.to_thread(target.parent.mkdir, parents=True, exist_ok=True)

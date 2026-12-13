@@ -6,10 +6,18 @@ from collections import Counter
 from html import escape
 
 from telebatch.core.batchfile import ParsedBatch, batch_line, header_line
-from telebatch.core.models import Job, Outcome, Run, State
+from telebatch.core.failkinds import LABELS
+from telebatch.core.models import Job, Outcome, Run, State, stage_of
 from telebatch.utils.text import bar, clip, human_size, human_time
 
 LIMIT = 4000  # Telegram allows 4096
+FAILCARD_LIMIT = 3900
+FAILCARD_ROWS = 8  # newest failures written on the failure card itself
+
+FAIL_RUNNING = "Updated here while the batch runs."
+FAIL_FINISHED = "✅ Batch finished. The list with links comes as a .txt."
+FAIL_STOPPED = "🛑 The batch was stopped. Its failed files come as a .txt, with their links."
+FAIL_RESTART = "♻️ Restarting: this card stops here. /retry and the Failed page keep these."
 
 QUALITIES = ("360", "480", "720", "1080", "best", "audio")
 QUALITY_LABEL = {"best": "Best", "audio": "Audio only"}
@@ -79,21 +87,45 @@ def skipped_text(name: str, problems: list) -> str:
     return "\n".join(out) + "\n"
 
 
+def size_text(done: int, total: int) -> str:
+    """'12 MB / 80 MB' while partial, the total once complete, '' if unknown."""
+    if total:
+        return f"{human_size(done)} / {human_size(total)}" if done < total else human_size(total)
+    return human_size(done) if done else ""
+
+
 def job_line(job: Job) -> str:
-    p = job.progress
-    icon = {"upload": "📤"}.get(job.stage, "📥") if job.state is not State.READY else "⏸"
+    p, stage = job.progress, stage_of(job)
+    icon = {"uploading": "📤", "waiting": "⏸", "processing": "⚙️", "retrying": "🔁"}.get(stage, "📥")
     head = f"{icon} <b>{job.position}.</b> {escape(clip(job.title, 60))}"
     if job.state is State.READY:
         return f"{head}\n      waiting for an upload slot"
-    facts = []
-    if p.done:
-        facts.append(human_size(p.done) + (f" / {human_size(p.total)}" if p.total else ""))
-    if p.speed:
+    # Bytes moving: size, speed, time. Anything else (merging, waiting out a
+    # limit, a retry): its own word, so no speed is shown that isn't there.
+    moving = stage in ("downloading", "uploading") and p.speed > 0
+    facts = [size_text(p.done, p.total)]
+    if moving:
         facts.append(f"{human_size(p.speed)}/s")
-    if p.eta:
-        facts.append(human_time(p.eta))
-    detail = " · ".join(facts) or escape(p.phase or "starting")
+        if p.eta:
+            facts.append(human_time(p.eta))
+        if p.parts > 1:
+            facts.append(f"part {p.part}/{p.parts}")
+    else:
+        facts.insert(0, escape(p.phase or "starting"))
+    detail = " · ".join(f for f in facts if f)
     return f"{head}\n      {bar(p.percent, 10)} {p.percent:.0f}%  {detail}"
+
+
+def left_line(run: Run) -> str:
+    """'⏳ 15 left (🎬 12 + 📄 3) · ~6h 20m'. Whole minutes: a card is not
+    edited (Telegram limits edits) only because a second went by."""
+    left = run.left()
+    text = f"⏳ {left['total']} left"
+    if left["light"]:
+        text += f" (🎬 {left['heavy']} + 📄 {left['light']})" if left["heavy"] else f" (📄 {left['light']})"
+    if run.eta_s:
+        text += f" · ~{human_time(max(60, run.eta_s // 60 * 60))}"
+    return text
 
 
 def card(run: Run) -> str:
@@ -101,14 +133,11 @@ def card(run: Run) -> str:
     c = run.counts
     active = [j for j in run.jobs.values() if j.state in (State.DOWNLOADING, State.UPLOADING)]
     ready = sum(j.state is State.READY for j in run.jobs.values())
-    waiting = run.open - len(active) - ready
     head = [f"📦 <b>{escape(clip(run.name, 100))}</b>",
             f"{bar(run.percent, 16)} <b>{run.percent:.0f}%</b>  ({run.settled}/{run.total})", ""]
     tail = ["", f"✅ {c[Outcome.UPLOADED]} uploaded   🗄 {c[Outcome.EXISTING]} known   ❌ {c[Outcome.FAILED]} failed",
-            f"⏳ {waiting} waiting" + (f"   ⏸ {ready} ready" if ready else "")]
+            left_line(run) + (f"   ⏸ {ready} ready" if ready else "")]
     tail += held_lines(run)
-    if eta := run.eta():
-        tail.append(f"🕐 about {human_time(eta)} left")
     body: list[str] = []
     for job in sorted(active, key=lambda j: (j.state is not State.UPLOADING, j.position)):
         line = job_line(job)
@@ -117,6 +146,37 @@ def card(run: Run) -> str:
             break
         body.append(line)
     return "\n".join(head + (body or ["getting started…"]) + tail)
+
+
+def _flat(text: str, limit: int) -> str:
+    """One line, clipped, escaped."""
+    return escape(clip(" ".join(str(text or "").split()), limit))
+
+
+def failure_card(run: Run, ending: str | None = None, retry: bool = True) -> str:
+    """The run's one failure card: counts by kind and the newest failures.
+    `ending`: None while the batch runs, else the closing line. No links (a
+    link can carry a token): those go only into the private .txt."""
+    failed = run.failures
+    kinds = Counter(f.get("kind") or "other" for f in failed)
+    top = kinds.most_common(4)
+    rest = len(failed) - sum(n for _, n in top)
+    lines = [f"❌ <b>{len(failed)} failed</b>{'' if ending else ' so far'} — {_flat(run.name, 60)}"]
+    if top:
+        lines.append(" · ".join(f"{escape(LABELS.get(k, k))}: {n}" for k, n in top)
+                     + (f" · other kinds: {rest}" if rest else ""))
+    tail = ["", ending or FAIL_RUNNING] + (["/retry re-queues the failed ones."] if retry else [])
+    budget = FAILCARD_LIMIT - sum(len(line) + 1 for line in lines + tail) - 40
+    rows: list[str] = []
+    for f in reversed(failed[-FAILCARD_ROWS:]):
+        row = f"• {f.get('position')}. {_flat(f.get('title'), 45)} — {_flat(f.get('reason'), 80)}"
+        if len(row) + 1 > budget:
+            break
+        rows.append(row)
+        budget -= len(row) + 1
+    if len(failed) > len(rows):
+        rows.append(f"…and {len(failed) - len(rows)} earlier")
+    return "\n".join(lines + ([""] + rows if rows else []) + tail)
 
 
 def summary(run: Run) -> str:
@@ -155,8 +215,9 @@ def overview(runs: list[Run], slots: dict, system: str, names: dict[int, str] | 
     for run in runs[:12]:
         who = f" · {escape(names[run.user_id])}" if names and run.user_id in names else ""
         active = sum(j.state in (State.DOWNLOADING, State.UPLOADING) for j in run.jobs.values())
+        left = f" · ~{human_time(max(60, run.eta_s // 60 * 60))} left" if run.eta_s else ""
         lines += [f"📦 <b>{escape(clip(run.name, 60))}</b>{who}",
-                  f"{bar(run.percent)} {run.percent:.0f}%  ({run.settled}/{run.total}, {active} active)", ""]
+                  f"{bar(run.percent)} {run.percent:.0f}%  ({run.settled}/{run.total}, {active} active){left}", ""]
     if len(runs) > 12:
         lines += [f"… and {len(runs) - 12} more", ""]
     used = "   ".join(f"{label} {slots[k]['busy']}/{slots[k]['limit']}"

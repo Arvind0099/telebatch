@@ -42,6 +42,8 @@ import aiohttp
 
 from telebatch.config import Settings
 from telebatch.core.errors import Deferred, JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
+from telebatch.core.eta import Pace, batch_eta
+from telebatch.core.failkinds import failure_kind
 from telebatch.core.holds import Holds
 from telebatch.core.live import Runtime
 from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
@@ -57,6 +59,7 @@ LOG = logging.getLogger("telebatch.scheduler")
 
 ADMIT_CHUNK = 400
 KEEP_FINISHED = 20
+MEASURE_EVERY = 5.0  # seconds between two estimates of the time left
 
 
 def _nothing() -> None:
@@ -127,12 +130,19 @@ class Scheduler:
         self._held: dict[str, list[Job]] = {}
         self._hold_why: dict[str, Deferred] = {}   # the last refusal per site
         self._hold_timers: dict[str, asyncio.TimerHandle] = {}
+        # Time left over everything running: batches share the slots, so
+        # one pace for all of them (each Run has its own as well). Started
+        # afresh whenever nothing runs: an idle hour is no slow pace.
+        self.pace = {lane: Pace() for lane in Lane}
+        self.estimate: dict = {"eta": 0, "rough": False, "open": 0}
+        self._measure_task: asyncio.Task | None = None
 
     # ── life cycle ──────────────────────────────────────────────────
     async def start(self) -> None:
         await asyncio.to_thread(shutil.rmtree, self.settings.work_dir, True)  # leftovers of a crash
         await asyncio.to_thread(self.settings.work_dir.mkdir, parents=True, exist_ok=True)
         self._loop_task = asyncio.create_task(self._dispatch_loop(), name="dispatcher")
+        self._measure_task = asyncio.create_task(self._measure_loop(), name="time-left")
 
     async def stop(self) -> None:
         """Stop without losing anything: no outcome is recorded."""
@@ -151,6 +161,9 @@ class Scheduler:
         if self._loop_task:
             self._loop_task.cancel()
             await asyncio.gather(self._loop_task, return_exceptions=True)
+        if self._measure_task:
+            self._measure_task.cancel()
+            await asyncio.gather(self._measure_task, return_exceptions=True)
         await self.store.queue_release()
         await asyncio.to_thread(shutil.rmtree, self.settings.work_dir, True)
         LOG.info("Scheduler stopped; %d job(s) are saved for the next start",
@@ -355,6 +368,7 @@ class Scheduler:
             if job.outcome is not None:
                 continue
             job.state, job.stage = State.UPLOADING, "upload"
+            job.progress.start("Uploading", stage="uploading")
             self._start(job, self._uploading, self._upload_worker(job, fetched, source))
 
     def _start(self, job: Job, slots: dict[str, Job], coro) -> None:
@@ -387,7 +401,7 @@ class Scheduler:
             fetched, source = await self._fetch(job)
             job.note = fetched.note
             job.state = State.READY
-            job.progress.start("Waiting for upload")
+            job.progress.start("Waiting for upload", stage="waiting")
             self._ready.setdefault(job.user_id, deque()).append((job, fetched, source))
             self._ready_count += 1
         except asyncio.CancelledError:
@@ -435,7 +449,7 @@ class Scheduler:
                         raise
                     wait = backoff(attempt)
                     LOG.info("%s: %s — retrying in %.0fs", job.title, describe(e), wait)
-                    job.progress.start("Retrying")
+                    job.progress.start("Retrying", stage="retrying")
                     await asyncio.sleep(wait)
         raise last
 
@@ -477,13 +491,25 @@ class Scheduler:
         """The synchronous half: exactly one caller gets True per job."""
         if job.outcome is not None:
             return False
+        # What it really did, for the time left: an upload is a whole file,
+        # anything else only the work it got through (a dead link: none).
+        credit = (1.0, 1.0) if outcome is Outcome.UPLOADED else job.work_done()
         job.outcome, job.state = outcome, State.DONE
         if reason:
             job.reason = reason
+        self.pace[job.lane].left_queue(*credit)
         if job.run:
             job.run.jobs.pop(job.id, None)
             job.run.counts[outcome] += 1
             job.run.recording += 1
+            job.run.pace[job.lane].left_queue(*credit)
+            if outcome is Outcome.FAILED:
+                # Shown on the run's one failure card by the reporter. A worker
+                # never sends a message itself: it would hold its slot through
+                # Telegram's flood limits, and 100 failures were 100 messages.
+                job.run.failures.append({
+                    "position": job.position, "title": job.title, "reason": job.reason, "stage": job.stage,
+                    "kind": failure_kind(job.reason, job.stage), "ts": time.time()})
         if outcome is not Outcome.UPLOADED:
             self._free_file(job)  # an upload keeps its claim until it is recorded
         LOG.info("[%s] %s. %s (%s)%s", outcome.value, job.position, job.title, job.batch_name,
@@ -582,6 +608,8 @@ class Scheduler:
         run.finished = time.time()
         del self.runs[run.id]
         self.finished.append(run)
+        if not self.runs:  # idle now: the next batch is measured on its own
+            self.pace = {lane: Pace() for lane in Lane}
         LOG.info("Batch finished: %s (%s)", run.name,
                  ", ".join(f"{n} {o.value}" for o, n in run.counts.items()) or "nothing to do")
         for callback in self.on_finished:
@@ -742,11 +770,16 @@ class Scheduler:
     # ── cancelling ──────────────────────────────────────────────────
     async def cancel_run(self, run_id: str) -> int:
         run = self.runs.get(run_id)
-        return await self._cancel(list(run.jobs.values())) if run else 0
+        if not run:
+            return 0
+        run.stopped = True  # the whole batch, not one file of it (its failure card says so)
+        return await self._cancel(list(run.jobs.values()))
 
     async def cancel_user(self, user_id: int) -> int:
-        jobs = [j for run in self.runs.values() if run.user_id == user_id for j in run.jobs.values()]
-        return await self._cancel(jobs)
+        runs = [run for run in self.runs.values() if run.user_id == user_id]
+        for run in runs:
+            run.stopped = True
+        return await self._cancel([j for run in runs for j in run.jobs.values()])
 
     async def cancel_job(self, job_id: str) -> bool:
         for run in self.runs.values():
@@ -769,7 +802,37 @@ class Scheduler:
         self._recorded(closed)
         return len(closed)
 
+    # ── time left ───────────────────────────────────────────────────
+    async def _measure_loop(self) -> None:
+        """Measured on its own clock: the estimate must not depend on somebody
+        watching, nor be worked out once per open dashboard."""
+        while True:
+            await asyncio.sleep(MEASURE_EVERY)
+            try:
+                self.measure(time.monotonic())
+            except Exception:
+                LOG.exception("Could not estimate the time left")
+
+    def measure(self, now: float) -> dict:
+        """Every batch's estimate (run.eta_s), then one over all of them:
+        {eta: seconds or None, rough, open: files counted}. `now` is monotonic."""
+        remaining = dict.fromkeys(Lane, 0)
+        down, up = dict.fromkeys(Lane, 0.0), dict.fromkeys(Lane, 0.0)
+        for run in list(self.runs.values()):
+            left, work = run.measure(now)
+            for lane in Lane:
+                remaining[lane] += left[lane]
+                down[lane] += work[lane][0]
+                up[lane] += work[lane][1]
+        eta, rough = batch_eta(self.pace, remaining, {lane: (down[lane], up[lane]) for lane in Lane}, now)
+        self.estimate = {"eta": eta, "rough": rough, "open": sum(remaining.values())}
+        return self.estimate
+
     # ── looking in ──────────────────────────────────────────────────
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
+
     def slots(self) -> dict:
         busy = Counter(job.lane for job in self._downloading.values())
         held = Counter(job.lane for jobs in self._held.values() for job in jobs if job.outcome is None)

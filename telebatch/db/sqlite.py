@@ -27,7 +27,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
 
-from telebatch.core.failkinds import kind as failure_kind
+from telebatch.core import failkinds
 from telebatch.db import integrity
 from telebatch.db.schema import migrate
 from telebatch.utils.aio import in_thread
@@ -78,7 +78,7 @@ class Database:
             if read_only:
                 conn.execute("PRAGMA query_only = ON")
             # failure_kind(reason, stage): the Failed page filters and counts by kind in SQL
-            conn.create_function("failure_kind", 2, failure_kind, deterministic=True)
+            failkinds.register(conn)
             self._local.conn = conn
             with self._open_lock:
                 self._open.append(conn)

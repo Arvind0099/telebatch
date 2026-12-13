@@ -33,10 +33,20 @@ only `fetch` gets it filled in (`ctx.url`).
 | `ctx.http` | a shared aiohttp session that refuses private networks |
 | `ctx.target("mp4")` | a clean path for the result |
 | `await ctx.run([...])` | run a program: timeouts, kill on cancel and the failure log are taken care of. `timeout=` shortens the limit of one run; `ctx.time_left()` is what is left of `JOB_TIMEOUT` when a source runs more than one program |
-| `ctx.progress.start("Downloading")`, `.update(done, total)`, `.set(percent)` | the live card |
+| `ctx.progress.start("Downloading", stage="downloading")`, `.update(done, total)`, `.set(percent, speed, eta)` | the live card |
+| `ctx.progress.hold("Merging", "processing")` | a step that moves no bytes: speed and time left go to 0, the size stays |
 | `ctx.cookies_file` | a private copy of the owner's cookies, or `None` |
 | `ctx.cookies_rejected()` | call when the site says the cookies are no longer valid: the dashboard and `/cookies` show it |
 | `ctx.settings` | limits and timeouts, live: `/control` may change them while the bot runs. Read a value where you use it (`ctx.settings.max_file_mb`), once per decision, never into a module constant |
+
+Stages (one colour each on the dashboard): `preparing` (started, no bytes yet),
+`downloading`, `processing` (merging, converting), `retrying` (waiting before another
+try). Without one, the stage is read from the phase (`core/models.py` `stage_of`): a
+download with bytes or a percent shows as `downloading`, before that `preparing`. `percent` feeds the time left: it may restart at 0 (the bot keeps the
+highest value per file), but should mean the whole file. A tool that fetches several
+streams one after the other (picture, then sound) counts each on from the sizes before
+it; with streams side by side, add their sizes and speeds and take the longest ETA. Take
+the speed only from the tool's speed field (a bitrate column is no speed).
 
 Raise
 

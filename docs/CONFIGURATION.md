@@ -109,7 +109,7 @@ and `/control` accept.
 | `ADMIN_USER` | `admin` | |
 | `SECRET_KEY` | derived | signs the sessions. Changing it (or the password) signs everybody out |
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | |
-| `PUBLIC_URL` | – | shown as a button in `/start`, and the address in shared links (without it: the address the dashboard was opened at) |
+| `PUBLIC_URL` | – | the dashboard's address: a button in `/start`, "🗂 Failed page" on failure cards (http(s) only; an address Telegram refuses, such as localhost, leaves the button out), and the address in shared links (without it: the address the dashboard was opened at) |
 | `TRUST_PROXY` | false | `true` behind a proxy **you** control: the visitor's address and HTTPS are then taken from its headers |
 | `SHARE_LINKS` | true | env-only · pages can be shared as links this bot serves (`/s/…`). `false` hides every Share button and makes every link answer 404 |
 | `SHARE_EXPIRY` | `7d` | **live** (group *Sharing*) · what the Share dialog offers first: `1h`, `24h` or `7d` (the log: always `24h` first). Links already made keep their end |

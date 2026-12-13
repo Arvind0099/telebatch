@@ -191,22 +191,15 @@ export function syncList(box, items, key, create, update) {
 export const stat = (label, id, ic, style = '') => `<div class="tile w1 h1 stat rise"><div class="top"><span class="label">${label}</span><span class="gl">${icon(ic)}</span></div><div class="big" id="${id}" style="${style}">–</div></div>`;
 
 
-/* Where a file is in the pipeline. The server sends state and phase; this is
-   the one place that turns them into a stage (shared pages do the same in
-   web/share.py: job_stage). */
+/* Where a file is in the pipeline. The server decides it and sends it as
+   `stage` (core/models.py stage_of, STAGES there in the same order); only an
+   answer without one falls back to the state. */
 export const STAGES = ['queued', 'preparing', 'downloading', 'processing', 'retrying', 'waiting', 'uploading'];
 export const STAGE_LABEL = {queued: 'Queued', preparing: 'Preparing', downloading: 'Downloading', processing: 'Processing',
   retrying: 'Retrying', waiting: 'Waiting for upload', uploading: 'Uploading'};
 export function stageOf(j) {
   if (j.stage && STAGE_LABEL[j.stage]) return j.stage;
-  const phase = (j.phase || '').toLowerCase();
-  if (j.state === 'queued') return 'queued';
-  if (j.state === 'ready') return 'waiting';
-  if (j.state === 'uploading') return phase.startsWith('splitting') ? 'processing' : phase.startsWith('waiting') ? 'retrying' : 'uploading';
-  if (j.state !== 'downloading') return 'queued';
-  if (phase.startsWith('retrying')) return 'retrying';
-  if (phase.startsWith('processing')) return 'processing';
-  return phase.startsWith('downloading') && (j.done > 0 || j.percent > 0) ? 'downloading' : 'preparing';
+  return {ready: 'waiting', downloading: 'downloading', uploading: 'uploading'}[j.state] || 'queued';
 }
 
 /* Shared links: on unless SHARE_LINKS=false; how long they live by default. */
@@ -287,3 +280,12 @@ export async function clearDialog({what, title, note = ''}) {
   toast(`${r.removed.toLocaleString()} cleared (${r.who})`, 'ok');
   return r.removed;
 }
+
+/* Time left: null = not known yet. Whole minutes, never "0s". */
+export const fmtLeft = s => {
+  if (s === null || s === undefined) return 'estimating…';
+  s = Math.round(Number(s) || 0);
+  if (s < 60) return 'under a minute';
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return [d && `${d}d`, h && `${h}h`, m && `${m}m`].filter(Boolean).join(' ');
+};

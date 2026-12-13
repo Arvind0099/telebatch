@@ -40,7 +40,7 @@ from aiohttp import web
 from telebatch.config import SHARE_EXPIRY
 from telebatch.core import failkinds
 from telebatch.core.batchfile import dump_batch
-from telebatch.core.models import Lane, Outcome, State
+from telebatch.core.models import Lane, Outcome, stage_of
 from telebatch.db.store import ShareLimit, StoreError
 from telebatch.utils import clock
 from telebatch.utils.masking import hide_links, mask
@@ -104,24 +104,10 @@ class Share:
 
 # ── small helpers ───────────────────────────────────────────────────
 def job_stage(job) -> str:
-    """The stage of a running file, for colours and labels. The progress
-    engine's own stage when it has one, else derived from the state."""
-    named = getattr(job.progress, "stage", "")
-    if named in STAGE_LABEL:
-        return named
-    # The same rules as stageOf() in static/js/core.js: keep them in step.
-    phase, p = (job.progress.phase or "").lower(), job.progress
-    if job.state is State.READY:
-        return "waiting"
-    if job.state is State.UPLOADING:
-        return "processing" if phase.startswith("splitting") else "retrying" if phase.startswith("waiting") else "uploading"
-    if job.state is State.DOWNLOADING:
-        if phase.startswith("retrying"):
-            return "retrying"
-        if phase.startswith("processing"):
-            return "processing"
-        return "downloading" if phase.startswith("downloading") and (p.done or p.percent) else "preparing"
-    return "queued"
+    """The stage of a running file, for colours and labels (core/models.py
+    stage_of; a file that ended meanwhile counts as queued)."""
+    stage = stage_of(job)
+    return stage if stage in STAGE_LABEL else "queued"
 
 
 def _kind_cell(reason: str, stage: str) -> tuple[str, dict]:

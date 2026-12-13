@@ -586,6 +586,15 @@ class Store:
         return await self.db.rows(f"SELECT id, user_id, batch_id, batch_name, payload FROM failures "
                                   f"WHERE {where} ORDER BY ts LIMIT 5000", args)
 
+    async def failures_of_batch(self, user_id: int, batch_id: str, since: float = 0.0,
+                                limit: int = 5000) -> list[dict]:
+        """Open failures of one batch of one user, oldest first; `since`: only
+        those of a run that started then. By id, not by name: a /retry run has
+        the same name, and failures_page() is capped for everybody at once."""
+        return await self.db.rows(
+            "SELECT batch_name, title, url, reason, stage, ts FROM failures WHERE user_id = ? AND resolved = 0 "
+            "AND batch_id = ? AND ts >= ? ORDER BY ts LIMIT ?", (user_id, batch_id, since, limit))
+
     async def resolve_failures(self, ids: list[str]) -> None:
         """They are being tried again; a retry that fails writes a new record."""
         now = time.time()

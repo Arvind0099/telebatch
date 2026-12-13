@@ -283,6 +283,18 @@ dialog.side[open]{animation:slidein .28s cubic-bezier(.2,.8,.2,1)}@keyframes sli
 /* sign-in */
 .login{width:min(400px,100%);padding:30px;display:grid;gap:10px}.login .mark{width:44px;height:44px;border-radius:14px}.login h1{font-size:26px;letter-spacing:-.03em;margin-top:8px}.login .btn{height:44px;margin-top:10px}.err{padding:10px 13px;border-radius:12px;font-size:14px;color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);border:1px solid color-mix(in srgb,var(--bad) 40%,transparent)}
 
+/* time left */
+.panel .left{color:var(--text);font-weight:600;margin-top:2px}
+.panel>.row.wrap>.grow{flex:1 1 180px}  /* the name keeps a line of its own on phones; chips and buttons wrap below */
+.stat .big.soft{font-size:21px;color:var(--muted);letter-spacing:-.01em}
+
+/* the Remaining drawer */
+.drawer.remaining{width:min(640px,100vw)}
+.seg3.lanes{margin:0;flex:none;width:280px}
+.clip3{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.rrow{align-items:center}.rrow .kind{font-size:12px}.rrow.gone{opacity:.35}
+@media (max-width:640px){.seg3.lanes{width:100%}.rrow .st span:last-child{display:none}}
+
 @media (max-width:980px){
   .bento{grid-template-columns:repeat(2,1fr);grid-auto-rows:minmax(104px,auto)}
   .bento>.tile,.bento>.w3,.bento>.w4,.bento>.w6{grid-column:span 2}.bento>.w1{grid-column:span 1}

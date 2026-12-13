@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from telebatch.app import App
 from telebatch.core.batchfile import parse_batch
-from telebatch.core.errors import Deferred
+from telebatch.core.errors import Deferred, JobError
 from telebatch.core.models import Item, Job, Lane, Outcome, State
 from tests.helpers import CoreTest, FakeSource, FakeStorage, links
 
@@ -34,6 +34,28 @@ class RefusingSource(FakeSource):
         if "slow" in ctx.url:
             await asyncio.sleep(0.4)
         return await super().fetch(ctx)
+
+
+class HalfThenFail(FakeSource):
+    """Gets 60 % of the way, fails the first time, starts again at 0."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    async def fetch(self, ctx):
+        self.calls[ctx.url] += 1
+        ctx.progress.start("Downloading", stage="downloading")
+        ctx.progress.set(60)
+        self.seen.append(ctx.job.work_done())
+        if self.calls[ctx.url] == 1:
+            raise JobError("network hiccup")
+        ctx.progress.set(10)
+        self.seen.append(ctx.job.work_done())
+        target = ctx.target("mp4")
+        target.write_bytes(b"x")
+        from telebatch.sources import Fetched
+        return Fetched(target)
 
 
 class SchedulerTest(CoreTest):
@@ -655,3 +677,82 @@ class SchedulerTest(CoreTest):
             self.assertEqual(dict(run.counts), {Outcome.FAILED: 1}, "0: a clear failure, no wait")
             self.assertEqual(core.scheduler.holds.active(), [])
             await self.assert_nothing_left(core)
+
+    # ── time left and failures ──────────────────────────────────────
+    async def test_outcomes_credit_only_the_work_done(self):
+        import telebatch.core.scheduler as module
+        original, module.backoff = module.backoff, lambda attempt: 0.01
+        try:
+            async with self.core() as core:
+                run = await core.scheduler.submit(7, "B", links("a", "b", "gone", "fail.pdf"))
+                overall = core.scheduler.pace[Lane.HEAVY]
+                await core.idle()
+                self.assertIsNot(core.scheduler.pace[Lane.HEAVY], overall, "idle: the next batch is measured afresh")
+                rows = await core.store.failures_of_batch(7, run.batch_id, since=run.started)
+                self.assertEqual(sorted(r["url"] for r in rows), ["http://x/fail.pdf", "http://x/gone"])
+                self.assertEqual(await core.store.failures_of_batch(7, run.batch_id, since=run.started + 3600), [])
+                self.assertEqual(await core.store.failures_of_batch(8, run.batch_id), [])
+        finally:
+            module.backoff = original
+        heavy, light = run.pace[Lane.HEAVY], run.pace[Lane.LIGHT]
+        self.assertEqual((heavy._down.done, heavy._up.done, heavy.uploaded), (2.0, 2.0, 2), "a dead link is no work")
+        self.assertEqual((light._down.done, light._up.done, light.uploaded), (0.0, 0.0, 0))
+        self.assertEqual((overall._down.done, overall.uploaded), (2.0, 2))
+        found = sorted((f["position"], f["kind"], f["stage"], f["reason"]) for f in run.failures)
+        self.assertEqual(found, [(3, "missing", "download", "HTTP Error 404"), (4, "network", "download", "network hiccup")])
+        self.assertTrue(all("url" not in f and f["ts"] > 0 for f in run.failures))
+
+    async def test_work_never_goes_back(self):
+        import telebatch.core.scheduler as module
+        original, module.backoff = module.backoff, lambda attempt: 0.01
+        try:
+            async with self.core(source=HalfThenFail()) as core:
+                run = await core.scheduler.submit(7, "B", links("a"))
+                await core.idle()
+        finally:
+            module.backoff = original
+        self.assertEqual(core.source.seen, [(0.6, 0.0), (0.6, 0.0), (0.6, 0.0)], "the retry started at 0, the work did not")
+        self.assertEqual((run.pace[Lane.HEAVY]._down.done, run.pace[Lane.HEAVY]._up.done), (1.0, 1.0))
+
+    async def test_time_left_is_measured(self):
+        async with self.core(source=FakeSource(delay=0.3)) as core:
+            run = await core.scheduler.submit(7, "B", links("a", "b", "c", "d.pdf"))
+            self.assertEqual(core.scheduler.estimate, {"eta": 0, "rough": False, "open": 0})
+            await self.wait_for(lambda: core.scheduler._downloading)
+            self.assertEqual(core.scheduler.measure(1000.0), {"eta": None, "rough": True, "open": 4})
+            self.assertEqual((run.eta_s, run.eta_rough), (None, True))
+            await self.wait_for(lambda: any(j.state is State.DOWNLOADING for j in run.jobs.values()))
+            job = next(j for j in run.jobs.values() if j.state is State.DOWNLOADING)
+            job.progress.set(50)
+            core.scheduler.measure(1001.0)
+            self.assertEqual(job.work, (0.5, 0.0), "measuring moves the ratchet")
+            await core.idle()
+            self.assertEqual(core.scheduler.measure(1100.0), {"eta": 0, "rough": False, "open": 0})
+            self.assertFalse(core.scheduler._measure_task.done())
+        self.assertTrue(core.scheduler._measure_task.done(), "stopped with the scheduler")
+
+    async def test_stages_follow_the_work(self):
+        async with self.core(source=FakeSource(delay=0.3), storage=FakeStorage(delay=1.0), heavy_slots=1,
+                             upload_slots=1) as core:
+            run = await core.scheduler.submit(7, "B", links("a", "b"))
+            await self.wait_for(lambda: core.scheduler._uploading)
+            job = next(iter(core.scheduler._uploading.values()))
+            self.assertEqual((job.progress.phase, job.progress.stage), ("Uploading", "uploading"))
+            await self.wait_for(lambda: any(j.state is State.READY for j in run.jobs.values()), 5)
+            ready = next(j for j in run.jobs.values() if j.state is State.READY)
+            self.assertEqual(ready.progress.stage, "waiting")
+            await core.idle()
+
+    async def test_a_stopped_batch_is_marked(self):
+        async with self.core(source=FakeSource(delay=5)) as core:
+            one = await core.scheduler.submit(7, "One", links("a", "b"))
+            two = await core.scheduler.submit(7, "Two", links("c"))
+            three = await core.scheduler.submit(8, "Three", links("d"))
+            await self.wait_for(lambda: core.scheduler._downloading)
+            await core.scheduler.cancel_job(next(iter(one.jobs.values())).id)
+            self.assertFalse(one.stopped, "one file is no stopped batch")
+            await core.scheduler.cancel_run(one.id)
+            await core.scheduler.cancel_user(7)
+            self.assertEqual((one.stopped, two.stopped, three.stopped), (True, True, False))
+            await core.scheduler.cancel_run(three.id)
+            await core.idle()

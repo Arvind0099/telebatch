@@ -6,7 +6,10 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
 - One event loop: nothing in a coroutine may block. Database work through `Database`,
   files through `utils/aio.in_thread`, programs through `utils/proc.run`.
 - A job ends only through `Scheduler._close`, before any await. While `_stopping`,
-  nothing is settled.
+  nothing is settled. `_close` also credits the time left (once per job; work never goes
+  back, see `core/eta.py`) and appends failures to `run.failures`.
+- Workers never send Telegram messages. Failures are shown by the reporter on the run's
+  one failure card (no links on it; the links go only into the private `.txt`).
 - `asyncio.timeout`, not `wait_for`.
 - Nothing connects to the database before `Database.open()` (work waits, then raises
   `NotReady`); `install_file()` and `repair()` run only before it. Queue rows carry
@@ -58,6 +61,8 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   the person did not ask for. No third-party paste service.
 - Chart colours come from what a thing is (`data-stage`, `data-k` from
   `failkinds.colour()`), never from its position in a chart (`static/js/charts.js`).
+  A file's stage is decided only by `core/models.py` `stage_of` (sent as `stage`); a new
+  stage goes into `STAGES` there, `core.js` and the `--k` rules of `app.css` together.
 - Times are stored as Unix seconds (UTC) and the JSON API sends numbers. Text for people
   goes through `utils/clock.py` (`clock.stamp(ts)`, `clock.fmt(ts, pattern)`) or, in the
   browser, `when()` / `clockTime()` / `fullTime()` from `core.js`. Never `time.strftime`,

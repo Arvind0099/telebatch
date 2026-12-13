@@ -10,7 +10,7 @@ telebatch/
   log.py           logging on its own thread, masked, with a memory ring for the dashboard
   cookies.py       the owner's cookie jar for yt-dlp: cleaned, summarised, never shown
   core/
-    models.py      Job, Run (a submitted batch), Progress, Outcome
+    models.py      Job, Run (a submitted batch), Progress (with its stage), Outcome
     live.py        live settings: Setting, LiveSettings (registry + store), Runtime (what code reads)
     scheduler.py   decides what runs; every job ends exactly once
     batchfile.py   parsing batch files (several batches, JSON), pure functions
@@ -18,6 +18,8 @@ telebatch/
     errors.py      permanent or transient? what does the user read?
     apibatches.py  batches sent by programs (/api/v1): caps, state, the finished callback
     holds.py       sites that refuse the server: their links wait (YOUTUBE.md)
+    eta.py         time left: Rate, Pace, batch_eta (pure)
+    failkinds.py   eight kinds of failure for the Failed page, its charts and the failure card (pure)
   sources/         link → file on disk (plugins)
   storage/         file → Telegram channel (or a folder in demo mode)
   db/
@@ -27,7 +29,7 @@ telebatch/
     sync.py        SQLite ⇄ MongoDB
     remote.py      MongoDB, and a fake one for tests
     apitables.py   the API's two tables: keys (hashed) and sent batches
-  bot/             commands, buttons, the live card, /control
+  bot/             commands, buttons, the live card and the failure card, /control
   web/             dashboard: server, API, static files; apiv1.py + apikeys.py: the key-only API
   utils/           processes, network guard, caches, masking, text, clock (TIMEZONE),
                    hlsgaps (HLS pieces a server no longer has)
@@ -72,6 +74,41 @@ starts work at once; nothing running is stopped by a lowering), `log_level` sets
 the root logger, `timezone` the clock. The live settings are loaded right after the
 database opens, before the scheduler exists; a pull that brings settings applies
 them before `sync.ready`.
+
+## Time left
+
+The unit of work is a file, and parts of running files count: a batch of hour-long
+videos has an estimate about a minute after the first bytes move, not after three files.
+
+* Every job keeps `work` = (downloaded, uploaded), each 0..1 (`Job.work_done`), and it only
+  rises: a retry, the next source or yt-dlp's second stream start a tool at 0 % again.
+* `Scheduler._close` credits each job once, to its run's and to the scheduler's `Pace` of
+  its lane: an upload is (1, 1), anything else only what it really did. A file that was in
+  the library or a dead link is (0, 0), so it can't make the rest look fast.
+* A `Rate` is the work gained over the last 15 minutes, measured up to *now*: when nothing
+  moves, the time left grows. Download and upload are measured apart and the slower one
+  decides; the uploads only count after three of them (or once everything is downloaded),
+  because the first ones trickle in behind the downloads. Videos and documents are
+  separate lanes; the slower lane decides, and documents never stand in for videos that
+  haven't moved yet ("estimating").
+* A task measures every 5 s (`Scheduler.measure`), never a request: `run.eta_s`,
+  `run.eta_rough` and `scheduler.estimate` are what cards and the dashboard show.
+
+## Progress and failures
+
+`Progress.stage` says what a file is doing: `preparing`, `downloading`, `processing`,
+`retrying`, `waiting` or `uploading` (`queued` before it starts). Sources and storage set
+it with `progress.start(phase, stage=…)`; a plugin that doesn't gets one from the job's
+state and phase (`stage_of`, the one place that decides it). A step that moves no bytes
+uses `progress.hold(phase, stage)`, which keeps how far it got and sets speed and time
+left to 0, so no frozen speed stays on the card.
+
+A failed file is appended to its run (`run.failures`, in `_close`: no link, the reason
+already masked). The reporter shows them on **one failure card** per batch: sent at the
+first failure, edited at most every 30 s with counts by kind (`core/failkinds.py`) and the
+8 newest, closed when the batch ends, is stopped or the bot restarts. A card the user
+deleted is never sent again. When the batch ends, its failed files come as a `.txt` with
+their links, read from the database by batch id and start time.
 
 ## Rules worth keeping
 
@@ -124,8 +161,11 @@ them before `sync.ready`.
 | A second run starts in a fresh folder | tools resume pieces by number, and the numbers belong to the old playlist |
 | A shared page masks (with the one masker, `utils.masking.mask`: variables' values too) and escapes each value as it goes in (`web/sharepage.py`); the finished page is never run through the masker | the masker knows `cookie:` and long numbers: it would break the page's own CSS and script, and a value that is masked late may already be split over two cells |
 | Colours belong to things, not to charts: a stage or failure kind is `data-stage` / `data-k` (`--k0`…`--k8` in `app.css`), the same on every page and on shared pages | a legend learnt once reads everywhere; light and dark are checked once, in one place |
-| A stage is derived from state and phase in one place per side (`stageOf` in `core.js`, `job_stage` in `web/share.py`) | two copies that drift show one file in two colours |
+| A stage is decided in one place, `stage_of` in `core/models.py` (a source's own word, else state and phase); the dashboard (`stage` in every job), shared pages and the bot's card show what it says | two copies that drift show one file in two colours |
 | Clearing the saved queue takes only rows of other boots (`queue.owner`) that no running batch holds, and records each as cancelled (`_event`) | a batch being submitted or a resume that is starting owns its rows; an API batch of the cleared files must end with exact counts, not stay paused |
+| Workers never send Telegram messages; a failure goes onto its run and the reporter shows it on the run's one failure card | a message per failure put 100+ messages in a chat, and each send held its download slot through Telegram's flood waits |
+| Work credited to the time left never goes back, and each job is credited once, in `_close` | a falling total makes the rate negative or jump; dead links credited as done make the rest look fast |
+| A card's last edit (summary, stopped, restarting) is made under the card's lock, with `closed` set first | an edit already on its way would otherwise land afterwards and overwrite it |
 
 ## Stopping
 

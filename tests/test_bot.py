@@ -78,17 +78,20 @@ class Query:
 class Client:
     def __init__(self):
         self.replies, self.documents, self.deleted, self.copied, self.edit_errors = [], [], [], [], []
-        self.sent, self.fail, self.is_connected = [], [], False
+        self.sent, self.fail, self.send_errors, self.is_connected = [], [], [], False
 
-    async def send_message(self, chat_id, text, **_):
+    async def send_message(self, chat_id, text, reply_markup=None, **_):
+        if self.send_errors:
+            raise self.send_errors.pop(0)
         message = Message(self, text, chat_id)
+        message.markup = reply_markup
         self.replies.append(message)
         return message
 
     async def send_document(self, chat_id=None, document=None, **kw):
         if self.fail:
             raise self.fail.pop(0)
-        self.sent.append(("document", document, kw))
+        self.sent.append(("document", document, {**kw, "chat_id": chat_id}))
         return SimpleNamespace(id=len(self.sent), chat=SimpleNamespace(id=-1001234), pin=self.pin)
 
     async def send_video(self, chat_id=None, video=None, **kw):
@@ -616,6 +619,174 @@ class BotTest(CoreTest):
         await self.app.reporter._edit(card, "y")
         self.assertNotIn(run.id, self.app.reporter._cards)
 
+    # ── the failure card ────────────────────────────────────────────
+    async def failing_run(self, n, name="Mine & co", slow="a"):
+        """A batch kept open by a slow video, with n documents that fail at once."""
+        self.c.source.delay = 120
+        lines = [f"Slow: http://x/{slow}"] + [f"T<b>{i}: http://x/tok-SECRET/gone{i}.pdf" for i in range(n)]
+        run = await self.c.scheduler.submit(USER, name, parse_batch("\n".join(lines)).items)
+        card = Message(self.client)
+        await self.app.reporter.attach(run, card)
+        await self.wait_for(lambda: len(run.failures) == n and not run.recording)
+        return run, card
+
+    @staticmethod
+    def fake_failure(run, position):
+        run.failures.append({"position": position, "title": f"Late {position}", "reason": "timed out",
+                             "stage": "download", "kind": "network", "ts": time.time()})
+
+    async def test_failure_card_is_one_message_edited_slowly(self):
+        run, card = await self.failing_run(100)
+        reporter = self.app.reporter
+        self.client.replies.clear()
+        await reporter.tick(1000.0)
+        self.assertEqual(len(self.client.replies), 1, "one message for 100 failures")
+        message = self.client.replies[0]
+        text = message.text
+        self.assertTrue(text.startswith("❌ <b>100 failed</b> so far — Mine &amp; co"), text)
+        self.assertIn("Not available: 100", text)
+        self.assertIn("• 101. T&lt;b&gt;99 — HTTP Error 404", text.splitlines()[3], "the newest first")
+        self.assertIn("…and 92 earlier", text)
+        self.assertIn("/retry re-queues the failed ones.", text)
+        self.assertNotIn("http", text)
+        self.assertNotIn("SECRET", text)
+        self.assertLess(len(text), 3900)
+        self.assertEqual(message.buttons(), [f"fails:{run.id}"])
+        self.fake_failure(run, 200)
+        await reporter.tick(1010.0)
+        self.assertEqual(message.edits, [], "at most every 30 s")
+        await reporter.tick(1031.0)
+        self.assertEqual(len(message.edits), 1)
+        self.assertIn("101 failed", message.text)
+        self.assertIn("Network or temporary: 1", message.text)
+        await reporter.tick(1100.0)
+        self.assertEqual(len(message.edits), 1, "nothing new, nothing edited")
+        self.assertEqual(len(self.client.replies), 1)
+        # Stopped: one last edit, and the list with the links as a .txt.
+        await self.c.scheduler.cancel_run(run.id)
+        await self.c.idle()
+        await self.wait_for(lambda: views.FAIL_STOPPED in message.text and self.client.sent)
+        self.assertTrue(message.text.startswith("❌ <b>101 failed</b> — Mine"), "no 'so far' any more")
+        self.assertEqual(message.buttons(), [], "the .txt replaces the Full list button")
+        self.assertIn("Cancelled", card.text)
+        _, document, extra = self.client.sent[-1]
+        self.assertEqual((extra["chat_id"], len(self.client.sent)), (USER, 1))
+        self.assertTrue(extra["caption"].startswith("❌ 100 failed file(s) of the stopped batch"), extra["caption"])
+        again = parse_batch(document.getvalue(), document.name)
+        self.assertEqual(len(again.items), 100)
+        self.assertIn("SECRET", document.getvalue().decode(), "the private .txt keeps the links")
+        self.assertNotIn(run.id, reporter._fails)
+        self.assertEqual(len(self.client.replies), 1)
+
+    async def test_failure_card_gone_or_flooded(self):
+        run, _ = await self.failing_run(2)
+        reporter, fails = self.app.reporter, self.app.reporter._fails[run.id]
+        self.client.replies.clear()
+        self.client.send_errors = [FloodWait()]
+        await reporter._refresh_failures(fails, 1000.0)
+        self.assertIsNone(fails.message)
+        await reporter._refresh_failures(fails, 1010.0)
+        self.assertIsNone(fails.message, "a failed send waits its turn too")
+        await reporter._refresh_failures(fails, 1031.0)
+        message = fails.message
+        self.assertEqual((message.text.split("\n")[0], self.client.replies), ("❌ <b>2 failed</b> so far — Mine &amp; co", [message]))
+        self.fake_failure(run, 9)
+        self.client.edit_errors = [type("MessageNotModified", (Exception,), {})()]
+        await reporter._refresh_failures(fails, 1100.0)
+        self.assertEqual(fails.shown[0], 3, "not modified: it counts as shown")
+        self.fake_failure(run, 10)
+        self.client.edit_errors = [type("MessageIdInvalid", (Exception,), {})()]
+        await reporter._refresh_failures(fails, 1200.0)
+        self.assertTrue(fails.dead)
+        self.fake_failure(run, 11)
+        await reporter._refresh_failures(fails, 1300.0)
+        await reporter.finished(run)
+        self.assertEqual((self.client.replies, message.edits), ([message], []), "a deleted card is never sent again")
+
+    async def test_failure_card_buttons(self):
+        run, _ = await self.failing_run(9)
+        reporter, fails = self.app.reporter, self.app.reporter._fails[run.id]
+        self.app.settings = Runtime(replace(self.app.settings.env, public_url="http://localhost:8080", admin_password="pw"),
+                                    self.app.settings.live)
+        self.client.send_errors = [type("ButtonUrlInvalid", (Exception,), {})()]
+        await reporter._refresh_failures(fails, 1000.0)
+        self.assertTrue(fails.no_url, "Telegram refused the address")
+        self.assertEqual(fails.message.buttons(), [f"fails:{run.id}"], "the card went out without it")
+        other, _ = await self.failing_run(1, "Other", slow="b")
+        self.app.settings = Runtime(replace(self.app.settings.env, public_url="https://bot.example"), self.app.settings.live)
+        await reporter._refresh_failures(reporter._fails[other.id], 1000.0)
+        markup = reporter._fails[other.id].message.markup
+        self.assertEqual([b.url for row in markup.inline_keyboard for b in row], ["https://bot.example/failed"])
+        # 📄 Full list: the failed files so far, privately, at most once a minute
+        query = await self.press(f"fails:{run.id}")
+        self.assertEqual(query.alerts, [("Sent.", False)])
+        _, document, extra = self.client.sent[-1]
+        self.assertEqual((extra["chat_id"], len(parse_batch(document.getvalue(), "x.txt").items)), (USER, 9))
+        self.assertIn("9 failed file(s) so far", extra["caption"])
+        self.assertIn("a moment ago", (await self.press(f"fails:{run.id}")).alerts[0][0])
+        await self.app.access.allow(77)
+        self.assertIn("not your batch", (await self.press(f"fails:{other.id}", user=77)).alerts[0][0])
+        self.assertIn("over", (await self.press("fails:nope")).alerts[0][0])
+        self.client.fail = [FloodWait()]
+        self.assertIn("try again", (await self.press(f"fails:{other.id}")).alerts[0][0])
+        self.assertEqual(len(self.client.sent), 1)
+
+    async def test_batch_over_within_a_tick_sends_no_card(self):
+        self.c.source.delay = 0.01
+        run = await self.c.scheduler.submit(USER, "Quick", parse_batch("A: http://x/gone1.pdf\nB: http://x/b").items)
+        card = Message(self.client)
+        await self.app.reporter.attach(run, card)
+        await self.c.idle()
+        await self.wait_for(lambda: "Done" in card.text and self.client.sent)
+        self.assertEqual(self.client.replies, [], "the summary and the .txt say it")
+        self.assertTrue(self.client.sent[-1][2]["caption"].startswith("❌ 1 failed file(s), with reasons."))
+        self.assertEqual(self.app.reporter._fails, {})
+
+    async def test_cancel_during_a_slow_edit_keeps_the_summary(self):
+        self.c.source.delay = 5
+        run = await self.c.scheduler.submit(USER, "Race", parse_batch("A: http://x/a").items)
+        gate, calls = asyncio.Event(), []
+
+        class Slow(Message):
+            async def edit_text(self, text, reply_markup=None):
+                calls.append(text)
+                if len(calls) == 1:  # the live card's edit is on its way
+                    await gate.wait()
+                await super().edit_text(text, reply_markup)
+        card = Slow(self.client)
+        await self.app.reporter.attach(run, card)
+        ticking = asyncio.create_task(self.app.reporter.tick(1000.0))
+        try:
+            await self.wait_for(lambda: calls)
+            await self.c.scheduler.cancel_run(run.id)
+            await self.wait_for(lambda: run.id not in self.c.scheduler.runs)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(calls), 1, "finished() waits for the edit on its way")
+        finally:
+            gate.set()
+            await ticking
+        await self.c.idle()
+        await self.wait_for(lambda: len(card.edits) == 2)
+        self.assertIn("📦", card.edits[0])
+        self.assertIn("Cancelled", card.text, "the stale edit landed first")
+
+    async def test_stopping_sends_nothing_new(self):
+        run, card = await self.failing_run(2)
+        other, other_card = await self.failing_run(1, "Other", slow="b")
+        reporter = self.app.reporter
+        await reporter._refresh_failures(reporter._fails[run.id], 1000.0)
+        message = reporter._fails[run.id].message
+        replies = len(self.client.replies)
+        await reporter.stop()
+        self.assertEqual(len(self.client.replies), replies, "no first card while stopping")
+        self.assertIn(views.FAIL_RESTART, message.text)
+        self.assertNotIn("/retry re-queues", message.text)
+        self.assertEqual(len(message.edits), 1)
+        for status in (card, other_card):
+            self.assertIn("Restarting", status.text)
+        await reporter.tick(5000.0)
+        self.assertEqual((len(self.client.replies), len(message.edits)), (replies, 1))
+
     # ── storage ─────────────────────────────────────────────────────
     async def test_telegram_upload_retries_the_send_only(self):
         storage = TelegramStorage(self.client, replace(SETTINGS, storage_chat=-1001234, split_mb=1), self.app.user_options)
@@ -630,6 +801,11 @@ class BotTest(CoreTest):
             self.client.fail = [FloodWait()]
             parts = await storage.upload(job, Fetched(path), self.folder)
             self.assertEqual([p.size for p in parts], [1024 * 1024, 1024 * 1024, 5])
+            self.assertEqual((job.progress.stage, job.progress.part, job.progress.parts), ("uploading", 3, 3))
+            job.state = State.UPLOADING
+            self.assertAlmostEqual(job.work_done()[1], 2 / 3, msg="two parts up, the third at 0 %")
+            job.progress.update(5, 5)
+            self.assertEqual(job.work_done(), (1.0, 1.0))
             self.assertEqual(parts[0].link, "https://t.me/c/1234/1")
             self.assertIn("T &amp; co", self.client.sent[0][2]["caption"])
             self.assertIn("Part 1/3", self.client.sent[0][2]["caption"])
@@ -671,3 +847,39 @@ class ViewTest(unittest.TestCase):
         self.assertLess(len(router.help_text(Level.OWNER)), 4096)
         job = Job(1, "b", "B" * 900, 1, "T" * 900, "u", "f", "720", Lane.HEAVY)
         self.assertLess(len(TelegramStorage.caption(job, "Part 1/2", {"caption": "c" * 900})), 1024)
+
+    def test_failure_card_fits_and_is_escaped(self):
+        for n in (0, 1, 500):
+            run = self.run_with(0)
+            run.failures = [{"position": i, "title": "<i>" + "t " * 200, "reason": "a\n<b>" + "r" * 300,
+                             "stage": "download", "kind": ("missing", "network", "blocked", "signin", "limits")[i % 5],
+                             "ts": 1.0} for i in range(n)]
+            for ending in (None, views.FAIL_FINISHED):
+                text = views.failure_card(run, ending)
+                self.assertLess(len(text), 3900)
+                self.assertNotIn("<i>", text)
+                self.assertNotIn("<b>r", text)
+                self.assertNotIn("\n<", text)
+            if n == 500:
+                self.assertIn(" · other kinds: 100", text)
+                self.assertIn("earlier", text)
+
+    def test_time_left_on_the_card(self):
+        run = self.run_with(2)
+        self.assertIn("⏳ 2 left\n", views.card(run) + "\n", "unknown: no time")
+        light = Job(1, "b", "B", 9, "Doc", "http://x/d.pdf", "fd", "720", Lane.LIGHT)
+        run.jobs[light.id] = light
+        run.eta_s = 6 * 3600 + 20 * 60 + 35
+        self.assertEqual(views.left_line(run), "⏳ 3 left (🎬 2 + 📄 1) · ~6h 20m")
+        run.eta_s = 20
+        self.assertTrue(views.left_line(run).endswith("· ~1m"), "never under a minute: no edit per second")
+        job = next(iter(run.jobs.values()))
+        job.progress.hold("Merging", "processing")
+        self.assertIn("Merging · 50 B / 100 B", views.job_line(job))
+        self.assertNotIn("/s", views.job_line(job))
+        job.state = State.UPLOADING
+        job.progress.start("Uploading Part 2/3", stage="uploading", part=2, parts=3)
+        job.progress.update(10, 100)
+        job.progress.set(10, 4096, 30)
+        self.assertIn("4.0 KB/s · 30s · part 2/3", views.job_line(job))
+        self.assertTrue(views.job_line(job).startswith("📤"))

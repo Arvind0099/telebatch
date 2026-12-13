@@ -1,5 +1,5 @@
 import {legend, lineChart, segbar, sparkline} from './charts.js';
-import {$, SHARING, STAGES, STAGE_LABEL, TZ_LABEL, api, ask, clearDialog, clockTime, dtf, esc, icon, setNumber, shareDialog, size, span, stageOf, syncList, toast, when} from './core.js';
+import {$, SHARING, STAGES, STAGE_LABEL, TZ_LABEL, api, ask, clearDialog, clockTime, debounce, dtf, esc, fmtLeft, icon, setNumber, shareDialog, size, span, stageOf, syncList, toast, when} from './core.js';
 
 const CIRCLE = 339.3;
 const TICK = 4000, SAMPLES = 90;  // the network and disk charts: one sample every 4 s, the last 6 minutes
@@ -13,6 +13,16 @@ function restartNote(restart, eta) {
   if (Date.now() / 1000 + eta < restart.earliest) return '';
   return restart.resumes ? ' · continues after the platform restart' : ' · a platform restart comes first: /resume after it';
 }
+
+const REMAINING = 50;  // files per page in the Remaining drawer
+const qualityName = q => q === 'best' ? 'Best' : q === 'audio' ? 'Audio only' : /^\d+$/.test(q || '') ? q + 'p' : String(q || '');
+// '12 left (10 videos · 2 documents) · about 6h 20m'; '' once nothing is open
+const leftLine = (left, eta, rough) => {
+  if (!left || !left.total) return '';
+  const kinds = [left.heavy && plural(left.heavy, 'video'), left.light && plural(left.light, 'document')].filter(Boolean);
+  const time = eta === null || eta === undefined ? 'estimating the time…' : `${rough ? 'roughly' : 'about'} ${fmtLeft(eta)}`;
+  return `${left.total.toLocaleString()} left` + (kinds.length ? ` (${kinds.join(' · ')})` : '') + ` · ${time}`;
+};
 
 export function mount(page) {
   page.innerHTML = `
@@ -35,17 +45,28 @@ export function mount(page) {
     <div class="tile col rise"><div class="top"><span class="label">Network</span><span class="gl">${icon('net')}</span></div>
       <div class="duo"><div><span class="key line" data-stage="downloading">Download</span><b id="down">–</b></div><div><span class="key line" data-stage="uploading">Upload</span><b id="upl">–</b></div></div>
       <div id="net"></div></div>
-    <div class="tile w3 h1 disk rise"><div class="col between"><div class="top"><span class="label">Work folder</span><span class="gl">${icon('disk')}</span></div>
+    <div class="tile h1 stat rise"><div class="top"><span class="label">Time left</span><span class="gl">${icon('clock')}</span></div>
+      <div><div class="big" id="left">–</div><div class="sub clip" id="leftSub">&nbsp;</div></div></div>
+    <div class="tile h1 disk rise"><div class="col between"><div class="top"><span class="label">Work folder</span><span class="gl">${icon('disk')}</span></div>
       <div class="big mid"><span id="work">0</span><small>MB · <span id="workFiles">0</span> files</small></div><div class="sub" id="machine">&nbsp;</div></div>
       <svg class="spark" id="workSpark" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Work folder size over the last minutes"><path class="area"/><path class="line"/></svg></div>
-    <div class="tile w3 h1 strip rise"><div><span class="label">Uptime</span><b id="up">–</b></div>
+    <div class="tile h1 strip rise"><div><span class="label">Uptime</span><b id="up">–</b></div>
       <div><span class="label">CPU</span><b id="cpu">–</b></div><div><span class="label">Processes</span><b id="procs">–</b></div><span class="grow"></span>
       <span class="sub"><span class="dot" id="live"></span> <span id="stamp">Connecting…</span></span></div>
   </section>
   <div id="holds"></div>
   <div class="head"><h2>Batches</h2><div class="row wrap">${SHARING ? `<button class="btn sm" id="share">${icon('share')} Share</button>` : ''}<button class="btn sm" id="clear">${icon('trash')} Clear…</button><button class="btn pri" id="add">${icon('plus')} New batch</button></div></div>
   <div id="runs"></div>
-  <div id="doneBox" hidden><div class="head"><h2>Just finished</h2></div><div class="tile list" id="done"></div></div>`;
+  <div id="doneBox" hidden><div class="head"><h2>Just finished</h2></div><div class="tile list" id="done"></div></div>
+  <div class="shade" id="rShade"></div>
+  <aside class="drawer remaining" id="rDrawer" aria-label="Remaining files" aria-hidden="true">
+    <div class="dhead"><div class="row top-align"><div class="grow"><div class="label">Remaining</div><h2 id="rName"></h2><div class="sub" id="rCounts">&nbsp;</div></div>
+      <button class="btn ico" id="rClose" aria-label="Close">${icon('x')}</button></div></div>
+    <div class="dtools"><div class="row wrap"><input class="field grow slim" id="rq" type="search" placeholder="Search by number or title…" aria-label="Search the remaining files" autocomplete="off">
+      <div class="seg3 lanes" id="rLane" role="group" aria-label="Show"><button data-lane="" aria-pressed="true">All</button><button data-lane="heavy" aria-pressed="false">Videos</button><button data-lane="light" aria-pressed="false">Documents</button></div></div></div>
+    <div class="dlist" id="rList"></div>
+    <div class="dfoot"><span class="grow sub" id="rRange"></span><button class="btn sm" id="rPrev" disabled>← Prev</button><button class="btn sm" id="rNext" disabled>Next →</button></div>
+  </aside>`;
 
   const memory = [], samples = [], work = [];
   const runsBox = $('#runs', page);
@@ -94,15 +115,15 @@ export function mount(page) {
     $('.bar>i', el).style.width = (active ? j.percent : j.state === 'ready' ? 100 : 0) + '%';
     const st = $('.st', el);
     st.dataset.stage = stage;
-    st.classList.toggle('live', active);
+    st.classList.toggle('live', active && stage !== 'processing' && !!j.speed);  // only while bytes move
     st.firstElementChild.textContent = STAGE_LABEL[stage];
   };
   const newRun = () => {
     const el = document.createElement('section');
     el.className = 'tile panel';
     el.innerHTML = `<div class="row wrap"><span class="ava"></span><div class="grow"><b class="what clip"></b><div class="sub who"></div></div>
-      <div class="row wrap chips"></div>${SHARING ? `<button class="btn sm ico" data-share-run title="Share this batch's progress" aria-label="Share this batch's progress">${icon('share')}</button>` : ''}<button class="btn sm bad" data-cancel-run>Cancel</button></div>
-      <div class="done"></div><div class="sub prog"></div><div class="jobs"></div><div class="sub more" hidden></div>`;
+      <div class="row wrap chips"></div>${SHARING ? `<button class="btn sm ico" data-share-run title="Share this batch's progress" aria-label="Share this batch's progress">${icon('share')}</button>` : ''}<button class="btn sm" data-remaining aria-haspopup="dialog">Remaining</button><button class="btn sm bad" data-cancel-run>Cancel</button></div>
+      <div class="done"></div><div class="sub prog"></div><div class="sub left"></div><div class="jobs"></div><div class="sub more" hidden></div>`;
     return el;
   };
   const fillRun = (el, r) => {
@@ -118,7 +139,9 @@ export function mount(page) {
       + STAGES.filter(s => stages[s]).map(s => `<span class="schip" data-stage="${s}">${stages[s].toLocaleString()} ${esc(STAGE_LABEL[s].toLowerCase())}</span>`).join('')
       + (n('failed') ? `<span class="chip bad">${n('failed')} failed</span>` : '');
     segbar($('.done', el), OUTCOMES.map(([k, label, tone]) => ({key: k, label, tone, value: n(k)})), {total, name: 'Done'});
-    $('.prog', el).textContent = `${r.settled.toLocaleString()} of ${r.total.toLocaleString()} done · ${n('uploaded')} uploaded, ${n('existing')} known` + (r.eta ? ` · about ${span(r.eta)} left` : '') + restartNote(last && last.system.restart, r.eta);
+    $('.prog', el).textContent = `${r.settled.toLocaleString()} of ${r.total.toLocaleString()} done · ${n('uploaded')} uploaded, ${n('existing')} known`;
+    const left = leftLine(r.left, r.eta, r.eta_rough);
+    $('.left', el).textContent = left && left + restartNote(last && last.system.restart, r.eta);
     syncList($('.jobs', el), r.jobs, j => j.id, newJob, fillJob);
     const more = $('.more', el); more.hidden = !r.hidden;
     more.textContent = `+ ${r.hidden.toLocaleString()} more waiting`;
@@ -154,6 +177,7 @@ export function mount(page) {
     $('#pctSub', page).textContent = total ? `${settled.toLocaleString()} of ${total.toLocaleString()} files` : 'Nothing running';
     setNumber($('#nUp', page), sum('uploaded')); setNumber($('#nEx', page), sum('existing')); setNumber($('#nFl', page), sum('failed'));
     setNumber($('#waiting', page), d.runs.reduce((n, r) => n + r.waiting, 0));
+    timeLeft(d.estimate);
     for (const [k, s] of Object.entries(d.slots)) {
       $(`#${k}B`, page).textContent = s.busy; $(`#${k}L`, page).textContent = s.limit; slots($(`#${k}S`, page), s.busy, s.limit);
     }
@@ -194,12 +218,111 @@ export function mount(page) {
     if (box.innerHTML !== html) box.innerHTML = html;
   }
 
+  /* Time left over everything running: the batches share the slots. */
+  function timeLeft(est) {
+    const left = (est && est.left) || {total: 0, heavy: 0, light: 0};
+    const big = $('#left', page), sub = $('#leftSub', page);
+    if (!left.total) {
+      big.textContent = '–'; big.classList.remove('soft');
+      sub.textContent = 'Nothing running'; sub.title = '';
+      return;
+    }
+    big.textContent = est.eta === null ? fmtLeft(null) : (est.rough ? '≈ ' : '') + fmtLeft(est.eta);
+    big.classList.toggle('soft', est.eta === null);
+    const text = [plural(left.total, 'file') + ' left', left.heavy && plural(left.heavy, 'video'), left.light && plural(left.light, 'document')].filter(Boolean).join(' · ')
+      + (est.eta === null ? ' · known after about a minute of progress' : est.rough ? ' · early estimate' : '')
+      + restartNote(last && last.system.restart, est.eta);
+    sub.textContent = text; sub.title = text;
+  }
+
+  /* The Remaining drawer: every open file of one batch, 50 at a time. The
+     live status lists only the first waiting ones. */
+  const R = {id: null, q: '', lane: '', offset: 0, control: null, opener: null, last: 0, hover: false};
+  const byId = id => $('#' + id, page);
+  const newRest = () => {
+    const row = document.createElement('div');
+    row.className = 'vrow rrow';
+    row.innerHTML = `<span class="idx"></span><div class="grow"><div class="nm clip3"></div><div class="sub kind"></div></div>
+      <span class="schip st"><span></span></span><button class="btn ico bad" data-rcancel title="Cancel this file">${icon('x')}</button>`;
+    return row;
+  };
+  const fillRest = (row, f) => {
+    row.className = 'vrow rrow';  // a cancel that failed leaves the row as it was
+    $('[data-rcancel]', row).disabled = false;
+    row.dataset.id = f.id;
+    $('.idx', row).textContent = f.position;
+    const name = $('.nm', row); name.textContent = f.title; name.title = f.title;
+    $('.kind', row).textContent = f.lane === 'light' ? 'Document' : ['Video', qualityName(f.quality)].filter(Boolean).join(' · ');
+    const stage = stageOf(f), st = $('.st', row);
+    st.dataset.stage = stage;
+    st.firstElementChild.textContent = STAGE_LABEL[stage];
+    $('[data-rcancel]', row).setAttribute('aria-label', `Cancel file ${f.position}`);
+  };
+  async function loadRemaining(quiet = false) {
+    if (!R.id) return;
+    if (R.control) R.control.abort();
+    const control = R.control = new AbortController();
+    R.last = Date.now();
+    if (!quiet) byId('rPrev').disabled = byId('rNext').disabled = true;
+    try {
+      const d = await api(`/api/runs/${encodeURIComponent(R.id)}/remaining?q=${encodeURIComponent(R.q)}&lane=${R.lane}&offset=${R.offset}&limit=${REMAINING}`, {signal: control.signal});
+      if (control !== R.control) return;
+      if (R.offset && R.offset >= d.total) {  // cancels made the list shorter: its last page
+        R.offset = Math.max(0, Math.ceil(d.total / REMAINING) - 1) * REMAINING;
+        R.control = null;
+        return await loadRemaining(quiet);
+      }
+      const c = d.counts;
+      byId('rName').textContent = d.name;
+      byId('rCounts').textContent = [plural(c.heavy + c.light, 'file'), c.heavy && plural(c.heavy, 'video'), c.light && plural(c.light, 'document')].filter(Boolean).join(' · ');
+      byId('rRange').textContent = d.total ? `${(d.offset + 1).toLocaleString()}–${(d.offset + d.files.length).toLocaleString()} of ${d.total.toLocaleString()}` : '';
+      byId('rPrev').disabled = d.offset <= 0;
+      byId('rNext').disabled = d.offset + d.files.length >= d.total;
+      const list = byId('rList');
+      if (!d.files.length) list.innerHTML = `<div class="empty"><b>${R.q || R.lane ? 'Nothing matches' : 'Nothing left'}</b>${R.q || R.lane ? 'Try another search or filter.' : ''}</div>`;
+      else { const empty = $('.empty', list); if (empty) empty.remove(); syncList(list, d.files, f => f.id, newRest, fillRest); }
+      if (!quiet) list.scrollTop = 0;
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      if (/not running/i.test(e.message)) { closeRemaining(); if (!quiet) toast(e.message); return; }
+      if (!quiet) toast(e.message, 'bad');
+    } finally {
+      if (R.control === control) R.control = null;
+    }
+  }
+  function openRemaining(id, button) {
+    Object.assign(R, {id, q: '', lane: '', offset: 0, opener: button});
+    byId('rq').value = '';
+    $('#rLane', page).querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.lane === ''));
+    byId('rName').textContent = $('.what', button.closest('.panel')).textContent;
+    byId('rCounts').innerHTML = '&nbsp;'; byId('rRange').textContent = '';
+    byId('rList').innerHTML = '<div class="empty">Loading…</div>';
+    document.body.classList.add('open'); byId('rDrawer').setAttribute('aria-hidden', 'false');
+    byId('rq').focus({preventScroll: true});
+    loadRemaining();
+  }
+  function closeRemaining() {
+    if (!R.id) return;
+    if (R.control) R.control.abort();
+    Object.assign(R, {id: null, control: null});
+    document.body.classList.remove('open'); byId('rDrawer').setAttribute('aria-hidden', 'true');
+    if (R.opener && R.opener.isConnected) R.opener.focus({preventScroll: true});
+    R.opener = null;
+  }
+  byId('rq').oninput = debounce(e => { R.q = e.target.value.trim(); R.offset = 0; loadRemaining(); });
+  // No quiet refresh under the mouse: rows moving up would put another file under the ✕.
+  byId('rList').onpointerenter = e => { if (e.pointerType === 'mouse') R.hover = true; };
+  byId('rList').onpointerleave = () => { R.hover = false; };
+  const key = e => { if (e.key === 'Escape' && R.id && !$('dialog[open]')) closeRemaining(); };
+  document.addEventListener('keydown', key);
+
   /* Live: the server sends a message whenever something changed. */
   let source = null, timer = 0;
   function connect() {
     source = new EventSource('/api/stream');
     source.onmessage = e => {
       render(JSON.parse(e.data));
+      if (R.id && !R.control && !R.hover && Date.now() - R.last > 4000) loadRemaining(true);  // quietly, at most every 4 s
       $('#stamp', page).textContent = `Live · ${clockTime()} ${TZ_LABEL}`.trim();
       $('#live', page).className = 'dot live ok';
     };
@@ -217,10 +340,27 @@ export function mount(page) {
   connect();
 
   page.onclick = async e => {
+    if (e.target.id === 'rShade') return closeRemaining();
     const b = e.target.closest('button');
     if (!b) return;
     try {
       if (b.id === 'add') return await add();
+      if ('remaining' in b.dataset) return openRemaining(b.closest('.panel').dataset.id, b);
+      if (b.id === 'rClose') return closeRemaining();
+      if (b.id === 'rPrev') { R.offset = Math.max(0, R.offset - REMAINING); return await loadRemaining(); }
+      if (b.id === 'rNext') { R.offset += REMAINING; return await loadRemaining(); }
+      if (b.dataset.lane !== undefined && b.closest('#rLane')) {
+        R.lane = b.dataset.lane; R.offset = 0;
+        $('#rLane', page).querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
+        return await loadRemaining();
+      }
+      if ('rcancel' in b.dataset) {
+        const row = b.closest('.rrow');
+        b.disabled = true; row.classList.add('gone');
+        try { await api(`/api/jobs/${row.dataset.id}/cancel`, {method: 'POST'}); toast('File cancelled', 'ok'); }
+        finally { loadRemaining(); }
+        return;
+      }
       if (b.id === 'share') return shareDialog({kind: 'queue', what: 'the queue'});
       if (b.id === 'clear') return await clearDialog({what: 'queue', title: 'the queue', note: 'Open files are cancelled the way /cancel does it (what is uploaded stays), and what an earlier run left for /resume is dropped.'});
       if ('shareRun' in b.dataset) { const panel = b.closest('.panel'); return shareDialog({kind: 'queue', params: {run_id: panel.dataset.id}, what: `“${$('.what', panel).textContent}”`}); }
@@ -244,7 +384,12 @@ export function mount(page) {
     await done;
   }
 
-  return () => { document.removeEventListener('visibilitychange', visible); clearTimeout(timer); clearInterval(ticker); if (source) source.close(); page.onclick = null; };
+  return () => {
+    document.removeEventListener('visibilitychange', visible); document.removeEventListener('keydown', key);
+    clearTimeout(timer); clearInterval(ticker); if (source) source.close(); page.onclick = null;
+    if (R.control) R.control.abort();
+    document.body.classList.remove('open');
+  };
 }
 
 /* ── New batch: a file (chosen, dropped or pasted), checked as you type ── */

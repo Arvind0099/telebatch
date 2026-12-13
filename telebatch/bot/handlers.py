@@ -263,6 +263,20 @@ async def retry_button(app, query, args) -> None:
         await app.reporter.announce(run, f"🔁 Retrying {run.total} file(s) of <b>{escape(run.name)}</b>…")
 
 
+@button("fails")
+async def failures_button(app, query, args) -> None:
+    """"📄 Full list" on a failure card: the batch's failed files so far as a
+    .txt, links included (a private message)."""
+    run = app.scheduler.runs.get(args[0]) if args else None
+    if not run or not app.reporter:
+        await query.answer("That batch is over; its list came as a .txt.", show_alert=True)
+        return
+    if run.user_id != query.from_user.id and await app.access.level(query.from_user.id) < Level.SUDO:
+        await query.answer("That is not your batch.", show_alert=True)
+        return
+    await query.answer(await app.reporter.full_list(run, query.from_user.id))
+
+
 @command("resume", "Continue what was interrupted", Level.SUDO)
 async def resume(app, message, args) -> None:
     count = await app.resume()

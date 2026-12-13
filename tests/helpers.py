@@ -127,7 +127,7 @@ class Core:
         """The process dies: nothing is released, nothing is cleaned up."""
         s = self.scheduler
         s._stopping = True
-        for task in [*s._tasks.values(), *s._admitting, *([s._loop_task] if s._loop_task else [])]:
+        for task in [*s._tasks.values(), *s._admitting, *(t for t in (s._loop_task, s._measure_task) if t)]:
             task.cancel()
         await asyncio.sleep(0.05)
         if self.sync._task:

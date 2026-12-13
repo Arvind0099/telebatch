@@ -21,7 +21,7 @@ from telebatch.core import failkinds
 from telebatch.core.apibatches import ApiError
 from telebatch.core.batchfile import clean_name, dump_batch, parse_batch
 from telebatch.core.live import NOT_SAVED
-from telebatch.core.models import Job, Run, State
+from telebatch.core.models import Job, Lane, Run, State, stage_of
 from telebatch.core.variables import SHARED, NotSaved, VarExists
 from telebatch.db.store import StoreError
 from telebatch.storage import thumbs
@@ -31,7 +31,7 @@ from telebatch.utils.text import safe_name
 
 LOG = logging.getLogger("telebatch.web")
 
-QUEUE_PREVIEW = 40   # waiting jobs listed per batch; the rest is a number
+QUEUE_PREVIEW = 40   # waiting jobs listed per batch; the rest is a number (and /remaining)
 CHECK_PROBLEMS = 100  # skipped lines listed by /api/submit/check; the rest is a number
 CHECK_BATCHES = 200
 MAX_STREAMS = 25
@@ -71,13 +71,15 @@ def job_view(job: Job) -> dict:
     p = job.progress
     return {"id": job.id, "position": job.position, "title": job.title, "url": job.url, "state": job.state.value,
             "lane": job.lane.value, "phase": p.phase, "percent": round(p.percent, 1), "speed": round(p.speed),
-            "eta": round(p.eta), "done": p.done, "total": p.total}
+            "eta": round(p.eta), "done": p.done, "total": p.total,
+            "stage": stage_of(job), "part": p.part, "parts": p.parts}
 
 
 def run_view(run: Run, name: str) -> dict:
     shown: list[Job] = []
-    waiting = 0
+    waiting = heavy = 0
     for job in list(run.jobs.values()):
+        heavy += job.lane is Lane.HEAVY
         if job.state is State.QUEUED:
             waiting += 1
             if waiting > QUEUE_PREVIEW:
@@ -85,18 +87,34 @@ def run_view(run: Run, name: str) -> dict:
         shown.append(job)
     order = {State.UPLOADING: 0, State.DOWNLOADING: 1, State.READY: 2, State.QUEUED: 3}
     shown.sort(key=lambda j: (order.get(j.state, 9), j.position))
+    left = {"total": run.open, "heavy": heavy, "light": run.open - heavy}
     return {"id": run.id, "name": run.name, "user_id": str(run.user_id), "user": name, "total": run.total,
-            "settled": run.settled, "percent": round(run.percent, 1), "eta": round(run.eta()),
+            "settled": run.settled, "percent": round(run.percent, 1),
+            "eta": run.eta_s if left["total"] else 0, "eta_rough": run.eta_rough, "left": left,
             "counts": {o.value: n for o, n in run.counts.items()}, "started": run.started,
             "via": "api" if run.tag else "",
             "waiting": waiting, "hidden": max(0, waiting - QUEUE_PREVIEW), "jobs": [job_view(j) for j in shown]}
 
 
+def estimate_view(scheduler, runs: list[dict]) -> dict:
+    """The time left over everything running (measured every few seconds by
+    the scheduler: batches share the slots), with the open files counted now."""
+    left = {k: sum(r["left"][k] for r in runs) for k in ("total", "heavy", "light")}
+    measured = scheduler.estimate
+    eta, rough = measured.get("eta"), measured.get("rough", True)
+    if not left["total"]:
+        eta, rough = 0, False
+    elif not measured.get("open"):  # measured before these files came: not known yet
+        eta, rough = None, True
+    return {"eta": eta, "rough": rough, "left": left}
+
+
 async def queue_snapshot(app) -> dict:
     users = await app.access.users()
     scheduler = app.scheduler
+    runs = [run_view(r, users.get(str(r.user_id), "")) for r in list(scheduler.runs.values())]
     return {
-        "runs": [run_view(r, users.get(str(r.user_id), "")) for r in list(scheduler.runs.values())],
+        "runs": runs, "estimate": estimate_view(scheduler, runs),
         "finished": [{"id": r.id, "name": r.name, "total": r.total, "finished": r.finished, "batch_id": r.batch_id,
                       "counts": {o.value: n for o, n in r.counts.items()}} for r in list(scheduler.finished)[::-1][:8]],
         "slots": scheduler.slots(), "system": await app.system(), "holds": scheduler.holds_view()}
@@ -228,6 +246,27 @@ async def cancel_run(request: web.Request) -> web.Response:
 async def cancel_job(request: web.Request) -> web.Response:
     done = await app_of(request).scheduler.cancel_job(request.match_info["id"])
     return ok() if done else fail("That file is not in the queue any more.", 404)
+
+
+async def remaining(request: web.Request) -> web.Response:
+    """Every open file of one running batch, paged. The live status lists
+    only the first waiting ones: a 5,000-line queue in every update was the
+    most expensive thing a dashboard can do. No links: one can carry a token."""
+    run = app_of(request).scheduler.runs.get(request.match_info["id"])
+    if not run:
+        return fail("That batch is not running any more.", 404)
+    offset, limit = number(request, "offset", 0, 0, 10**9), number(request, "limit", 50, 1, 200)
+    words, lane = request.query.get("q", "").strip().casefold(), request.query.get("lane", "")
+    jobs = list(run.jobs.values())  # in the order of the batch
+    counts = {"heavy": sum(j.lane is Lane.HEAVY for j in jobs)}
+    counts["light"] = len(jobs) - counts["heavy"]
+    if lane in ("heavy", "light"):
+        jobs = [j for j in jobs if j.lane.value == lane]
+    if words:
+        jobs = [j for j in jobs if words in f"{j.position} {j.title} {j.batch_name}".casefold()]
+    files = [{"id": j.id, "position": j.position, "title": j.title, "lane": j.lane.value, "quality": j.quality,
+              "state": j.state.value, "stage": stage_of(j)} for j in jobs[offset:offset + limit]]
+    return ok(id=run.id, name=run.name, files=files, total=len(jobs), offset=offset, limit=limit, counts=counts)
 
 
 # ── the library ─────────────────────────────────────────────────────
@@ -591,3 +630,4 @@ def register(r: web.UrlDispatcher) -> None:
     r.add_get("/api/cookies", cookies_get)
     r.add_put("/api/cookies", cookies_put)
     r.add_delete("/api/cookies", cookies_delete)
+    r.add_get("/api/runs/{id}/remaining", remaining)

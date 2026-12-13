@@ -7,6 +7,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from telebatch.core.eta import Pace, batch_eta
+
 
 class Lane(StrEnum):
     """Heavy work (videos) and light work (documents) have separate slots,
@@ -52,6 +54,13 @@ class Part:
         return {"chat_id": self.chat_id, "message_id": self.message_id, "link": self.link, "size": self.size}
 
 
+# What a file is doing now; one colour each on the dashboard (--k palette in
+# app.css, STAGES in static/js/core.js and web/sharepage.py: keep them in
+# step). A source or the storage names it (Progress.start / hold); left
+# empty, stage_of() reads it from the state and phase.
+STAGES = ("queued", "preparing", "downloading", "processing", "retrying", "waiting", "uploading")
+
+
 @dataclass
 class Progress:
     phase: str = ""
@@ -60,13 +69,28 @@ class Progress:
     percent: float = 0.0
     speed: float = 0.0
     eta: float = 0.0
+    stage: str = ""   # one of STAGES, or "" = from the job's state (stage_of)
+    part: int = 0     # uploads: this is part `part` of `parts`; 0 = no part is being sent
+    parts: int = 0
     _t: float = field(default=0.0, repr=False)
     _d: int = field(default=0, repr=False)
 
-    def start(self, phase: str) -> None:
+    def start(self, phase: str, stage: str = "", part: int = 0, parts: int = 0) -> None:
+        """A new step: everything starts from zero."""
         self.phase, self.done, self.total = phase, 0, 0
         self.percent = self.speed = self.eta = 0.0
+        self.stage, self.part, self.parts = stage, part, parts
         self._t, self._d = time.monotonic(), 0
+
+    def hold(self, phase: str, stage: str = "") -> None:
+        """A step that moves no bytes (merging, waiting out a limit): how far
+        it got stays, speed and time left are 0. Otherwise the last speed
+        stays on the card, frozen."""
+        self.phase = phase
+        if stage:
+            self.stage = stage
+        self.speed = self.eta = 0.0
+        self._t, self._d = time.monotonic(), self.done
 
     def update(self, done: int, total: int = 0) -> None:
         """Bytes so far. Speed is smoothed over about a second."""
@@ -115,6 +139,25 @@ class Job:
     # learned about the job, e.g. "held" (the site that refuses the server)
     # or a source's own note such as "yt_fallback".
     hints: dict = field(default_factory=dict, repr=False)
+    work: tuple[float, float] = (0.0, 0.0)  # see work_done()
+
+    def work_done(self) -> tuple[float, float]:
+        """How much of this file is downloaded and uploaded (0..1 each), for
+        the time left. A ratchet: each value only rises. A retry, the next
+        source or a second stream starts a tool's percent at 0 again, and
+        work going back would break the estimate (eta.Rate)."""
+        p = self.progress
+        if self.state is State.DOWNLOADING:
+            down, up = p.percent / 100, 0.0
+        elif self.state is State.READY:
+            down, up = 1.0, 0.0
+        elif self.state is State.UPLOADING:
+            down, up = 1.0, (max(p.part, 1) - 1 + p.percent / 100) / max(p.parts, 1)
+        else:
+            down = up = 0.0
+        old_down, old_up = self.work
+        self.work = (max(old_down, min(max(down, 0.0), 1.0)), max(old_up, min(max(up, 0.0), 1.0)))
+        return self.work
 
     def payload(self) -> dict:
         """What is needed to queue this job again (after a restart, retry)."""
@@ -154,6 +197,15 @@ class Run:
     recording: int = 0  # jobs that ended but are still being written down
     tag: str = ""       # the API batch it carries; the run id changes on resume, the tag doesn't
     notes: list[tuple[int, str, str]] = field(default_factory=list)  # (position, title, note) of uploads
+    stopped: bool = False  # cancelled as a whole (not just a file of it)
+    # Time left: what left the queue (Scheduler._close) and the last estimate
+    # (Scheduler.measure): seconds, None while unknown; rough = early.
+    pace: dict[Lane, Pace] = field(default_factory=lambda: {lane: Pace() for lane in Lane}, repr=False)
+    eta_s: int | None = None
+    eta_rough: bool = True
+    # {position, title, reason, stage, kind, ts} per failed file, for the
+    # failure card. No links: a link can carry a token.
+    failures: list[dict] = field(default_factory=list, repr=False)
 
     @property
     def open(self) -> int:
@@ -172,8 +224,56 @@ class Run:
         return self.settled / self.total * 100 if self.total else 100.0
 
     def eta(self) -> float:
-        """Rough time left, from the pace so far."""
-        done = self.counts[Outcome.UPLOADED] + self.counts[Outcome.FAILED]
-        if not done or not self.open:
-            return 0.0
-        return (time.time() - self.started) / done * self.open
+        """The time left in seconds, 0 while unknown (eta_s says None).
+        From the last measure(), which the scheduler runs every few seconds."""
+        return float(self.eta_s or 0)
+
+    def left(self) -> dict[str, int]:
+        """Open files, by lane: {total, heavy, light}."""
+        heavy = sum(job.lane is Lane.HEAVY for job in list(self.jobs.values()))
+        return {"total": self.open, "heavy": heavy, "light": self.open - heavy}
+
+    def tally(self) -> tuple[dict[Lane, int], dict[Lane, tuple[float, float]]]:
+        """Open files and their work (downloaded, uploaded), by lane. Moves
+        each job's ratchet (Job.work_done)."""
+        remaining = dict.fromkeys(Lane, 0)
+        down, up = dict.fromkeys(Lane, 0.0), dict.fromkeys(Lane, 0.0)
+        for job in list(self.jobs.values()):
+            d, u = job.work_done()
+            remaining[job.lane] += 1
+            down[job.lane] += d
+            up[job.lane] += u
+        return remaining, {lane: (down[lane], up[lane]) for lane in Lane}
+
+    def measure(self, now: float) -> tuple[dict[Lane, int], dict[Lane, tuple[float, float]]]:
+        """Estimate the time left (eta_s, eta_rough); `now` is monotonic.
+        Called every few seconds by the scheduler, never per viewer: the
+        samples must not depend on who watches."""
+        remaining, work = self.tally()
+        self.eta_s, self.eta_rough = batch_eta(self.pace, remaining, work, now)
+        return remaining, work
+
+
+def stage_of(job: Job) -> str:
+    """The stage shown for a job (one of STAGES; a finished one: its outcome).
+    Its own word if a source or the storage set one, otherwise read from its
+    state and phase (a source that names no stage). The one place that
+    decides it: the dashboard, shared pages and the bot's card use this."""
+    if job.state is State.QUEUED:
+        return "queued"
+    if job.state is State.READY:
+        return "waiting"
+    if job.state is State.DONE:
+        return job.outcome.value if job.outcome else ""
+    p = job.progress
+    if p.stage in STAGES:
+        return p.stage
+    phase = (p.phase or "").lower()
+    if job.state is State.UPLOADING:
+        return ("processing" if phase.startswith("splitting")
+                else "retrying" if phase.startswith("waiting") else "uploading")
+    if phase.startswith("retrying"):
+        return "retrying"
+    if phase.startswith(("processing", "merging")):
+        return "processing"
+    return "downloading" if p.done or p.percent else "preparing"

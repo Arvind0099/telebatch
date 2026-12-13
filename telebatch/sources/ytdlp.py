@@ -40,6 +40,8 @@ from telebatch.utils.net import BlockedURL, check_host, check_url
 LOG = logging.getLogger("telebatch.sources.ytdlp")
 
 _MARK = "tbprogress:"
+_DESTINATION = "[download] Destination:"
+_PROCESSING = ("[Merger]", "[ExtractAudio]", "[VideoConvertor]", "[Fixup")
 _YOUTUBE = re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I)
 
 HOLD_KEY = "youtube"
@@ -117,6 +119,12 @@ def format_selector(quality: str) -> str:
     if quality == "best" or not quality.isdigit():
         return "bv*+ba/b"
     return f"bv*[height<={quality}]+ba/b[height<={quality}]/wv*+ba/w"
+
+
+def _streams() -> dict:
+    """What _on_line counts with over one yt-dlp run: the size of the streams
+    before this one (picture, then sound) and the whole so far."""
+    return {"before": 0, "total": 0}
 
 
 class _Seen:
@@ -211,13 +219,14 @@ class YtDlpSource(Source):
             await check_host(ctx.url, ctx.settings.allow_private_urls)
         except BlockedURL as e:
             raise PermanentError(str(e)) from None
-        ctx.progress.start("Downloading")
+        ctx.progress.start("Starting", stage="preparing")
         extra = await in_thread(self.header_config, ctx.work_dir, ctx.headers_for())
+        streams = _streams()  # per run: a retry starts the card afresh
         gone = _Seen(_PIECE_GONE)
-        on_line = gone.wrap(lambda line: self._on_line(ctx, line))
+        on_line = gone.wrap(lambda line: self._on_line(ctx, line, streams=streams))
         result = await ctx.run(self.command(ctx, extra), on_line=on_line)
         if not result.ok and _refused(ctx, result):
-            result = await self._server_refused(ctx, result, extra, on_line)
+            result = await self._server_refused(ctx, result, extra, on_line, streams)
         if not result.ok:
             if problem := _cookie_error(ctx, result):
                 raise problem
@@ -237,7 +246,8 @@ class YtDlpSource(Source):
         return Fetched(target)
 
     async def _server_refused(self, ctx: FetchContext, result: proc.ProcResult, extra: Sequence[str] = (),
-                              on_line: Callable[[str], None] | None = None) -> proc.ProcResult:
+                              on_line: Callable[[str], None] | None = None,
+                              streams: dict | None = None) -> proc.ProcResult:
         """YouTube's player API refused this server's IP. Once more at once,
         in the same slot, with other player clients (they often still get
         the video); kept on the job, so a later retry of it uses them too.
@@ -249,7 +259,9 @@ class YtDlpSource(Source):
             ctx.job.hints[FALLBACK] = True
             LOG.warning("YouTube refused the player API for %s (403), once more with %s | %s",
                         ctx.job.title, clients, ctx.job.command)
-            ctx.progress.start("Downloading")
+            ctx.progress.start("Starting", stage="preparing")
+            if streams is not None:  # on_line counts with it: the new run starts from 0
+                streams.update(_streams())
             result = await ctx.run(self.command(ctx, extra),
                                    on_line=on_line or (lambda line: self._on_line(ctx, line)))
             if result.ok or not _refused(ctx, result):
@@ -271,7 +283,7 @@ class YtDlpSource(Source):
         most = s.missing_pieces_max_percent  # live: read once, so the check and the cap agree
         if most <= 0:
             raise PermanentError(MISSING, detail, command)
-        ctx.progress.start("Checking for missing pieces")
+        ctx.progress.start("Checking for missing pieces", stage="preparing")
         plan = await self._find_gaps(ctx, detail)
         if worst := plan.too_many(most):
             raise PermanentError(f"too many pieces missing on the server ({len(worst.gone)} of {worst.total})",
@@ -291,10 +303,10 @@ class YtDlpSource(Source):
         else:
             url, local = ctx.url, False  # the pieces are back: the link itself, once more
         phase = "Downloading without missing pieces"
-        ctx.progress.start(phase)
-        again = _Seen(_PIECE_GONE)
+        ctx.progress.start(phase, stage="preparing")
+        again, streams = _Seen(_PIECE_GONE), _streams()
         result = await ctx.run(self.command(ctx, extra, url=url, folder=folder, local=local),
-                               on_line=again.wrap(lambda line: self._on_line(ctx, line, phase)),
+                               on_line=again.wrap(lambda line: self._on_line(ctx, line, phase, streams)),
                                timeout=max(ctx.time_left(), 30))
         if not result.ok:
             if again:
@@ -337,18 +349,33 @@ class YtDlpSource(Source):
 
     # ── output ──────────────────────────────────────────────────────
     @staticmethod
-    def _on_line(ctx: FetchContext, line: str, phase: str = "Downloading") -> None:
+    def _on_line(ctx: FetchContext, line: str, phase: str = "Downloading", streams: dict | None = None) -> None:
+        """yt-dlp fetches picture and sound one after the other (bv*+ba), each
+        counted from 0. The second is counted on from the first one's size,
+        so the bar doesn't jump back and the size is the whole file's."""
+        streams = streams if streams is not None else _streams()
         if not line.startswith(_MARK):
-            if line.startswith(("[Merger]", "[ExtractAudio]", "[VideoConvertor]", "[Fixup")):
-                ctx.progress.phase = "Processing"
+            if line.startswith(_DESTINATION) and streams["total"]:
+                streams["before"] = streams["total"]  # the next stream: count on from here
+            elif line.startswith(_PROCESSING):
+                ctx.progress.hold("Merging" if line.startswith("[Merger]") else "Processing", "processing")
             return
         info = json.loads(line[len(_MARK):])
-        done, total = info.get("downloaded_bytes") or 0, info.get("total_bytes") or info.get("total_bytes_estimate") or 0
+        before = streams["before"]
+        done = info.get("downloaded_bytes") or 0
+        size = info.get("total_bytes") or info.get("total_bytes_estimate") or 0
         fragments, index = info.get("fragment_count") or 0, info.get("fragment_index") or 0
-        percent = done / total * 100 if total else index / fragments * 100 if fragments else 0
-        ctx.progress.phase = phase
-        ctx.progress.done, ctx.progress.total = int(done), int(total)
-        ctx.progress.set(percent, info.get("speed") or 0, info.get("eta") or 0)
+        if not size and fragments and index and done:
+            size = done * fragments / index  # an estimate from the pieces so far
+        if size:
+            streams["total"] = int(before + size)
+            percent = (before + done) / (before + size) * 100
+        else:
+            percent = index / fragments * 100 if fragments and not before else ctx.progress.percent
+        p = ctx.progress
+        p.phase, p.stage = phase, "downloading"
+        p.done, p.total = int(before + done), streams["total"] if size else 0
+        p.set(percent, info.get("speed") or 0, info.get("eta") or 0)  # speed: only yt-dlp's own field
 
     @staticmethod
     def _result(work_dir: Path) -> Path | None:

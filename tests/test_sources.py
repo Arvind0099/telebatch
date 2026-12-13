@@ -1,5 +1,6 @@
 """Downloads against a real HTTP server on this machine."""
 import asyncio
+import json
 import shutil
 import subprocess
 import unittest
@@ -118,7 +119,7 @@ class SourceTest(CoreTest):
         got = await DirectSource().fetch(ctx)
         self.assertEqual(got.path.read_bytes(), BODY)
         self.assertEqual((got.path.name, got.kind), ("Chapter 1 Intro basics.pdf", "document"))
-        self.assertEqual(ctx.progress.percent, 100)
+        self.assertEqual((ctx.progress.percent, ctx.progress.stage), (100, "downloading"))
 
     async def test_broken_connection_is_resumed(self):
         got = await DirectSource().fetch(self.context(f"{self.base}/broken.pdf"))
@@ -204,6 +205,44 @@ class SourceTest(CoreTest):
         argv = YtDlpSource().command(replace(ctx, settings=Runtime(ctx.settings, live)))
         self.assertEqual(argv[argv.index("--concurrent-fragments") + 1], "3")
         self.assertEqual(argv[argv.index("--max-filesize") + 1], "500M")
+
+    async def test_ytdlp_progress_counts_picture_and_sound(self):
+        ctx, source = self.context("https://x/v"), YtDlpSource()
+        streams = {"before": 0, "total": 0}
+        p = ctx.progress
+
+        def feed(line="", **info):
+            source._on_line(ctx, line or "tbprogress:" + json.dumps(info), streams=streams)
+        p.start("Starting", stage="preparing")
+        feed("[download] Destination: media.f137.mp4")
+        feed(downloaded_bytes=450, total_bytes=900, speed=100.0, eta=5)
+        self.assertEqual((p.done, p.total, p.percent, p.speed, p.stage), (450, 900, 50, 100, "downloading"))
+        feed(downloaded_bytes=900, total_bytes=900, speed=100.0, eta=0)
+        feed("[download] Destination: media.f140.m4a")  # the sound: counted on from the picture
+        feed(downloaded_bytes=0, total_bytes_estimate=100, speed=None)
+        self.assertEqual((p.done, p.total), (900, 1000))
+        self.assertGreaterEqual(p.percent, 90, "never below the picture's share")
+        feed(downloaded_bytes=50, total_bytes=100, speed=80.0, eta=1)
+        self.assertEqual((p.done, p.total, p.percent, p.speed), (950, 1000, 95, 80))
+        feed('[Merger] Merging formats into "media.mp4"')
+        self.assertEqual((p.phase, p.stage, p.speed, p.eta, p.done, p.percent), ("Merging", "processing", 0, 0, 950, 95))
+        feed("[FixupM3u8] Fixing MPEG-TS in MP4 container")
+        self.assertEqual((p.phase, p.speed), ("Processing", 0))
+        # pieces without a size: the size is estimated from the pieces so far
+        streams = {"before": 0, "total": 0}
+        feed(downloaded_bytes=0, fragment_index=0, fragment_count=10)
+        self.assertEqual((p.percent, p.total), (0, 0))
+        feed(downloaded_bytes=300, fragment_index=3, fragment_count=10)
+        self.assertEqual((p.done, p.total, round(p.percent)), (300, 1000, 30))
+        command = source.command(ctx)
+        self.assertIn("download:tbprogress:%(progress)j", command)
+
+    async def test_stages_of_the_local_storage(self):
+        ctx = self.context(f"{self.base}/notes.pdf")
+        got = await DirectSource().fetch(ctx)
+        parts = await LocalStorage(self.folder / "stored").upload(ctx.job, got, ctx.work_dir)
+        p = ctx.progress
+        self.assertEqual((len(parts), p.stage, p.part, p.parts, p.percent), (1, "uploading", 1, 1, 100))
 
     async def test_ytdlp_errors_are_readable(self):
         with self.assertRaises(JobError) as caught:

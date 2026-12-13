@@ -43,19 +43,20 @@ class TelegramStorage:
         options = await self._user_options(job.user_id)
         paths = [fetched.path]
         if fetched.path.stat().st_size > limit:
-            job.progress.start("Splitting")
+            job.progress.start("Splitting", stage="processing")
             split = media.split_video if fetched.kind == "video" else media.split_bytes
             paths = await split(fetched.path, limit, work_dir)
             await asyncio.to_thread(fetched.path.unlink)  # the parts are complete copies
         parts = []
         for number, path in enumerate(paths, start=1):
             label = f"Part {number}/{len(paths)}" if len(paths) > 1 else ""
-            parts.append(await self._send(job, fetched.kind, path, label, options, work_dir))
+            parts.append(await self._send(job, fetched.kind, path, label, options, work_dir, (number, len(paths))))
             if len(paths) > 1:
                 await asyncio.to_thread(path.unlink)
         return parts
 
-    async def _send(self, job: Job, kind: str, path: Path, label: str, options: dict, work_dir: Path) -> Part:
+    async def _send(self, job: Job, kind: str, path: Path, label: str, options: dict, work_dir: Path,
+                    part: tuple[int, int] = (1, 1)) -> Part:
         caption = self.caption(job, label, options)
         # The user's own, else the owner's default for this kind, else (videos) a frame.
         thumb = options.get("thumb") or (options.get("default_thumbs") or {}).get(thumbs.kind_for(kind)) or None
@@ -69,25 +70,26 @@ class TelegramStorage:
             if not thumb:
                 found = await media.thumbnail(path, info.duration, work_dir / f"{path.stem[:40]}.thumb.jpg")
                 common["thumb"] = str(found) if found else None
-            message = await self._attempt(job, label, lambda: self.client.send_video(
+            message = await self._attempt(job, label, part, lambda: self.client.send_video(
                 video=str(path), duration=info.duration, width=info.width, height=info.height,
                 **common))
         elif kind == "audio":
             info = await media.probe(path)
-            message = await self._attempt(job, label, lambda: self.client.send_audio(
+            message = await self._attempt(job, label, part, lambda: self.client.send_audio(
                 audio=str(path), duration=info.duration, title=clip(job.title, 60), **common))
         else:
-            message = await self._attempt(job, label, lambda: self.client.send_document(
+            message = await self._attempt(job, label, part, lambda: self.client.send_document(
                 document=str(path), **common))
         if message is None:
             raise JobError("Telegram did not confirm the upload")
         return Part(message.chat.id, message.id, message_link(message.chat.id, message.id), size)
 
-    async def _attempt(self, job: Job, label: str, send: Callable[[], Awaitable[Any]]) -> Any:
+    async def _attempt(self, job: Job, label: str, part: tuple[int, int], send: Callable[[], Awaitable[Any]]) -> Any:
         """Retry a single send, never the whole file: parts that went
-        through are not sent twice."""
+        through are not sent twice. `part`: (number, of how many), so the
+        time left knows how much of a split file is up."""
         for attempt in range(1, SEND_ATTEMPTS + 1):
-            job.progress.start(f"Uploading {label}".strip())
+            job.progress.start(f"Uploading {label}".strip(), stage="uploading", part=part[0], parts=part[1])
             try:
                 return await send()
             except asyncio.CancelledError:
@@ -99,7 +101,7 @@ class TelegramStorage:
                                    f"{type(e).__name__}: {e}") from e
                 wait = wait + 2 if wait else 4 * attempt
                 LOG.warning("Upload of %s failed (%s); retrying in %ss", job.title, type(e).__name__, wait)
-                job.progress.start(f"Waiting {wait}s")
+                job.progress.hold(f"Waiting {wait}s", "retrying")
                 await asyncio.sleep(wait)
 
     @staticmethod

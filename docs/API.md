@@ -10,11 +10,12 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | Method | Path | Input | Result |
 |---|---|---|---|
 | GET | `/health` | no sign-in | `status`: `ok` or `starting`; `database`: `loading`, `ok` or `damaged` (always 200) |
-| GET | `/api/status` | | `runs`, `finished`, `slots`, `system` |
+| GET | `/api/status` | | `runs`, `estimate`, `finished`, `slots`, `system`, `holds` (below) |
 | GET | `/api/stream` | | the same as server-sent events, whenever it changes |
 | POST | `/api/submit/check` | `text`, `name`, `kind` | what `submit` would queue; writes nothing (below) |
 | POST | `/api/submit` | `text`, `name`, `kind`, `quality`, `force` | `id`, `ids`, `total`, `unique`, `batches`, `problems`, `duplicates` |
 | POST | `/api/runs/{id}/cancel` | | `cancelled` |
+| GET | `/api/runs/{id}/remaining` | `?q=&lane=heavy\|light&offset=&limit=` (≤ 200, default 50) | `files`, `total`, `counts` (below) |
 | POST | `/api/jobs/{id}/cancel` | | |
 | GET | `/api/batches` | `?q=&order=name\|new\|size&offset=&limit=` (≤ 100) | `batches`, `total`, `totals` |
 | PATCH | `/api/batches/{id}` | `name`, `note`, `locked`, any of them | `batch` |
@@ -111,6 +112,31 @@ field left out stays as it is; `value` may be left out (or empty) only while `ho
 (compared as a set) and `header` stay the same. `hosts` is a list or a text with commas
 or spaces. `new: true` answers 409 if the name exists; a database that did not answer
 gives 503 and changes nothing. See [VARIABLES.md](VARIABLES.md).
+
+## The queue
+
+`/api/status` (and every `/api/stream` message):
+
+* each of `runs` has `left` `{total, heavy, light}` (open files; heavy = videos, light =
+  documents), `eta` (seconds, `null` while unknown, `0` when nothing is open) and
+  `eta_rough` (`true`: an early estimate, fewer than three uploads so far). Its `jobs`
+  list the active ones and the first 40 waiting; `hidden` counts the rest.
+* each job has `stage`: `queued`, `preparing`, `downloading`, `processing`, `retrying`,
+  `waiting` (for an upload slot) or `uploading`, and for uploads `part` of `parts`
+  (0 = none).
+* `estimate` `{eta, rough, left}` is the same over everything running: the batches share
+  the slots, so one pace counts for all of them.
+
+The estimate is measured every 5 s by the bot itself, not per request. It counts parts of
+running files, times downloads and uploads apart (the slower decides) and videos apart
+from documents. Files that were already in the library or failed at once count as no
+work, so a row of dead links doesn't make the rest look fast.
+
+`/api/runs/{id}/remaining` lists every open file of a running batch in batch order,
+50 at a time: `files` `[{id, position, title, lane, quality, state, stage}]`, `total`
+(after `q` and `lane`), `offset`, `limit` and `counts` `{heavy, light}` of the whole
+batch. `q` is a case-blind search over number, title and batch name. No links: one can
+carry a token. 404 `That batch is not running any more.` once it has ended.
 
 ## Live settings
 
@@ -259,7 +285,9 @@ stored.
 
 Times come twice: ISO-8601 in UTC (`created`, `finished`) and Unix seconds
 (`created_at`, `finished_at`), like every other TeleBatch answer. `active` and
-`eta_seconds` are there only while the batch runs. The counts are exact, also across
+`eta_seconds` are there only while the batch runs; `eta_seconds` is the time left the
+bot measures for the dashboard (from the work done in the last minutes), 0 while it is
+not known yet. The counts are exact, also across
 restarts and crashes: each outcome is counted in the database transaction that
 records it.
 

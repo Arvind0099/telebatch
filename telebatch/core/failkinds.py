@@ -1,8 +1,10 @@
 """What kind of failure is it? A handful of kinds, read from the reason
 people see, so the Failed page can group, colour and filter them.
 
-Pure and stdlib only. The database registers `kind` as the SQLite function
-failure_kind(reason, stage), so a filter by kind pages in SQL.
+Pure and stdlib only. `register(connection)` makes `kind` the SQLite
+function failure_kind(reason, stage) (db/sqlite.py does it on every
+connection), so a filter by kind pages in SQL. The scheduler stores the kind
+of each failure on its run for the failure card (bot/reporter.py).
 
 At most 8 kinds plus "other": the dashboard has 8 chart colours and gives
 them out in this order (`colour`), so a kind keeps its colour. A new kind
@@ -11,6 +13,7 @@ goes at the end (before "other"); never reorder.
 from __future__ import annotations
 
 import re
+import sqlite3
 
 KINDS = ("blocked", "signin", "missing", "unsupported", "limits", "network", "restart", "upload", "other")
 
@@ -70,3 +73,8 @@ def colour(name: str) -> int:
     if name == "other" or name not in KINDS:
         return 0
     return min(KINDS.index(name) + 1, 8)
+
+
+def register(connection: sqlite3.Connection) -> None:
+    """`SELECT failure_kind(reason, stage) …` on this connection."""
+    connection.create_function("failure_kind", 2, kind, deterministic=True)

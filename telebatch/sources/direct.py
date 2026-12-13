@@ -36,7 +36,7 @@ class DirectSource(Source):
         return Lane.LIGHT if extension(url) in DOC_EXT else Lane.HEAVY
 
     async def fetch(self, ctx: FetchContext) -> Fetched:
-        ctx.progress.start("Downloading")
+        ctx.progress.start("Downloading", stage="downloading")
         ctx.job.command = ""
         part = ctx.work_dir / "download.part"
         limit = ctx.settings.max_file_mb * MB  # live: read once for this file

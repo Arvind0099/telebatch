@@ -28,6 +28,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from html import escape
 
+from telebatch.core.models import STAGES  # the data-stage values: one list for the dashboard and shares
 from telebatch.utils import clock
 from telebatch.utils.masking import mask
 
@@ -35,7 +36,6 @@ TONES = ("ok", "bad", "warn", "info", "vio")
 # The dashboard's six accents (main.js), baked into the page as --a1/--a2.
 ACCENTS = {"aurora": ("#8b5cf6", "#2dd4bf"), "ocean": ("#3b82f6", "#22d3ee"), "sunset": ("#f97316", "#ec4899"),
            "forest": ("#10b981", "#a3e635"), "rose": ("#f43f5e", "#a78bfa"), "gold": ("#eab308", "#fb923c")}
-STAGES = ("queued", "preparing", "downloading", "processing", "retrying", "waiting", "uploading")
 
 _masker: ContextVar[Callable[[str], str]] = ContextVar("share_masker", default=mask)
 
