@@ -1,3 +1,4 @@
+/* History page: how every file ended (uploaded, known, failed, cancelled); search, share, clear. */
 import {$, SHARING, TZ_LABEL, api, clearDialog, debounce, esc, icon, latest, setNumber, shareDialog, stat, toast, when} from './core.js';
 
 const CLS = {uploaded: 'ok', existing: 'info', failed: 'bad', cancelled: 'warn'};

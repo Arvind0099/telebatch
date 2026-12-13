@@ -1,3 +1,4 @@
+/* Queue page: running batches live, + New batch, time left, the Remaining list, charts, restart countdown. */
 import {legend, lineChart, segbar, sparkline} from './charts.js';
 import {$, SHARING, STAGES, STAGE_LABEL, TZ_LABEL, api, ask, clearDialog, clockTime, debounce, dtf, esc, fmtLeft, icon, setNumber, shareDialog, size, span, stageOf, syncList, toast, when} from './core.js';
 

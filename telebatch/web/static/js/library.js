@@ -1,3 +1,4 @@
+/* Library page: batches and their files; search, rename, lock, export, send to Telegram. */
 import {$, $$, SHARING, api, ask, copyText, debounce, esc, httpLink, icon, latest, setNumber, shareDialog, size, stat, toast} from './core.js';
 
 const PAGE = 30, ITEMS = 50;

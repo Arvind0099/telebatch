@@ -1,3 +1,4 @@
+/* System page: health, sync and backups, restart, cookies, variables, API keys, default thumbnails, shared links. */
 import {$, $$, SHARING, api, ask, esc, fullTime, icon, latest, setNumber, size, span, stat, toast, when} from './core.js';
 import {mountApiTile} from './apikeys.js';
 import {mountVars} from './vars.js';

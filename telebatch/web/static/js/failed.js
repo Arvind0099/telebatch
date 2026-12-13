@@ -1,3 +1,4 @@
+/* Failed page: every failure with its reason, grouped by kind, failures per day; retry, share, clear. */
 import {columns, hbars, legend, segbar} from './charts.js';
 import {$, SHARING, TZ_LABEL, api, clearDialog, copyText, debounce, dtf, esc, fullTime, httpLink, icon, latest, setNumber, shareDialog, toast, when} from './core.js';
 

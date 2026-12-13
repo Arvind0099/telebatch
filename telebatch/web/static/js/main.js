@@ -1,3 +1,4 @@
+/* The dashboard shell: page switching without reloads, side panel, accent picker, command palette. */
 import {tip} from './charts.js';
 import {$, $$, api, debounce, esc, icon, toast} from './core.js';
 

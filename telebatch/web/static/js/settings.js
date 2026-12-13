@@ -1,3 +1,4 @@
+/* Settings page: the live settings by group; a change applies at once. */
 import {$, $$, api, esc, icon, setNumber, setZone, toast} from './core.js';
 
 /* Live settings. The server checks, stores and applies every change; this

@@ -1,3 +1,4 @@
+/* Logs page: the live log (masked by the server); filter, copy, share, clear. */
 import {$, $$, SHARING, TZ_LABEL, api, clearDialog, clockTime, copyText, debounce, esc, icon, setNumber, shareDialog, stat, toast} from './core.js';
 
 const KEEP = 2500;

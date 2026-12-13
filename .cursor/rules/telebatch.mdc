@@ -1,0 +1,6 @@
+---
+description: TeleBatch rules and code map
+alwaysApply: true
+---
+
+Follow @AGENTS.md (commands, which files for which change, rules). Find files with @docs/CODEMAP.md instead of opening them.

@@ -1,3 +1,4 @@
+/* The sign-in form of login.html. */
 const form = document.getElementById('login'), error = document.getElementById('error');
 
 form.addEventListener('submit', async e => {

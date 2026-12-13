@@ -1,0 +1,15 @@
+# Files an AI assistant never needs to read here (AGENTS.md, "Don't read")
+docs/images/
+LICENSE
+data/
+demo-data/
+*.db
+*.db-wal
+*.db-shm
+*.db.gz
+*.log
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
