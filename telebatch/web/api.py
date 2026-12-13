@@ -14,6 +14,7 @@ from aiohttp import web
 from telebatch.bot.views import QUALITIES
 from telebatch.core.batchfile import batch_name, dump_batch, parse_batch
 from telebatch.core.models import Job, Run, State
+from telebatch.core.variables import SHARED, NotSaved, VarExists
 from telebatch.db.store import StoreError
 from telebatch.utils import clock
 from telebatch.utils.masking import mask
@@ -295,7 +296,43 @@ async def remove_user(request: web.Request) -> web.Response:
     app, user_id = app_of(request), request.match_info["id"]
     if not user_id.isdigit() or not await app.access.deny(int(user_id)):
         return fail("That user has no access.", 404)
-    return ok(cancelled=await app.scheduler.cancel_user(int(user_id)))
+    cancelled = await app.scheduler.cancel_user(int(user_id))
+    try:  # their own variables go with the access
+        await app.variables.drop_scope(int(user_id))
+    except StoreError:
+        pass  # logged; without access nobody can use them
+    return ok(cancelled=cancelled)
+
+
+# ── variables (the shared ones; personal ones are set in the bot) ────
+async def list_vars(request: web.Request) -> web.Response:
+    variables = app_of(request).variables
+    return ok(entries=variables.describe(SHARED), loaded=variables.loaded)
+
+
+async def put_var(request: web.Request) -> web.Response:
+    """Write-only: a value goes in, never out. Left out (or empty), the saved
+    value stays, which is allowed only while domains and header stay."""
+    variables, data = app_of(request).variables, await body(request)
+    value = data.get("value")
+    try:
+        name = await variables.put(SHARED, data.get("name"), value=None if value in (None, "") else value,
+                                   hosts=data.get("hosts"), header=data.get("header"), note=data.get("note"),
+                                   new=bool(data.get("new")), by="dashboard")
+    except VarExists as e:
+        return fail(str(e), 409)
+    except NotSaved as e:
+        return fail(str(e), 503)
+    return ok(name=name, entries=variables.describe(SHARED))
+
+
+async def delete_var(request: web.Request) -> web.Response:
+    variables = app_of(request).variables
+    try:
+        gone = await variables.delete(SHARED, request.match_info["name"], by="dashboard")
+    except NotSaved as e:
+        return fail(str(e), 503)
+    return ok(entries=variables.describe(SHARED)) if gone else fail("That one is already gone.", 404)
 
 
 def register(r: web.UrlDispatcher) -> None:
@@ -321,3 +358,6 @@ def register(r: web.UrlDispatcher) -> None:
     r.add_post("/api/backup", backup)
     r.add_post("/api/users", add_user)
     r.add_delete("/api/users/{id}", remove_user)
+    r.add_get("/api/vars", list_vars)
+    r.add_put("/api/vars", put_var)
+    r.add_delete("/api/vars/{name}", delete_var)

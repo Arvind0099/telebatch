@@ -2,10 +2,15 @@
 
 A display filter, not a security boundary: new code should still avoid
 putting secrets in text in the first place.
+
+There is ONE masker, `mask`, for log lines, job commands, tool output,
+failure records and API answers. The app gives it the deployment's secrets
+(set_secrets) and the variables' redactor (add_redactor) at start.
 """
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 HIDDEN = "<hidden>"
 
@@ -22,12 +27,30 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
      r"\1" + HIDDEN),
 )
 
+Redactor = Callable[[str], str]
+
 
 class Masker:
-    """Rules above plus the exact secret values of this deployment."""
+    """Exact secret values of this deployment, then the redactors (values
+    known only at runtime), then the rules above.
+
+    Called from logging in any thread: secrets and redactors are tuples that
+    are replaced, never changed in place, so a call reads one consistent set."""
 
     def __init__(self, secrets: list[str] | None = None):
-        self._secrets = sorted((s for s in secrets or [] if s), key=len, reverse=True)
+        self._secrets: tuple[str, ...] = ()
+        self._redactors: tuple[Redactor, ...] = ()
+        self.set_secrets(secrets)
+
+    def set_secrets(self, secrets: list[str] | None) -> None:
+        self._secrets = tuple(sorted((s for s in secrets or [] if s), key=len, reverse=True))
+
+    def add_redactor(self, fn: Redactor) -> None:
+        if fn not in self._redactors:
+            self._redactors = (*self._redactors, fn)
+
+    def remove_redactor(self, fn: Redactor) -> None:
+        self._redactors = tuple(r for r in self._redactors if r != fn)
 
     def __call__(self, text: str) -> str:
         if not isinstance(text, str) or not text:
@@ -35,6 +58,11 @@ class Masker:
         for secret in self._secrets:
             if secret in text:
                 text = text.replace(secret, HIDDEN)
+        for redactor in self._redactors:
+            try:
+                text = redactor(text)
+            except Exception:  # never let masking break a log line (and never log from here)
+                pass
         for pattern, replacement in _RULES:
             text = pattern.sub(replacement, text)
         return text

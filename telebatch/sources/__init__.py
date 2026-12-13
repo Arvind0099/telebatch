@@ -12,9 +12,10 @@ import pkgutil
 import sys
 from pathlib import Path
 
+from telebatch.core.variables import VarSpec
 from telebatch.sources.base import FetchContext, Fetched, Source
 
-__all__ = ["FetchContext", "Fetched", "Registry", "Source"]
+__all__ = ["FetchContext", "Fetched", "Registry", "Source", "VarSpec"]
 
 LOG = logging.getLogger("telebatch.sources")
 
@@ -73,3 +74,17 @@ class Registry:
     def best(self, url: str) -> Source | None:
         found = self.candidates(url)
         return found[0] if found else None
+
+    def declared(self) -> list[VarSpec]:
+        """The variables every source declares; a name declared twice keeps
+        its first declaration."""
+        found: dict[str, VarSpec] = {}
+        for source in self.sources:
+            for spec in getattr(source, "variables", ()) or ():
+                if not isinstance(spec, VarSpec):
+                    LOG.warning("%s.variables: %r is not a VarSpec", source.name, spec)
+                elif spec.name in found:
+                    LOG.warning("Variable %s is declared by two sources; %s's is ignored", spec.name, source.name)
+                else:
+                    found[spec.name] = spec
+        return list(found.values())

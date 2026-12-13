@@ -19,6 +19,7 @@ from telebatch.bot.access import Access
 from telebatch.config import Settings
 from telebatch.core.models import Run
 from telebatch.core.scheduler import Scheduler
+from telebatch.core.variables import Variables
 from telebatch.db.integrity import RepairFailed, RepairSkipped, has_library
 from telebatch.db.sqlite import Database
 from telebatch.db.store import Store, StoreError, restore_library
@@ -27,10 +28,9 @@ from telebatch.log import LogSystem
 from telebatch.sources import Registry
 from telebatch.storage.local import LocalStorage
 from telebatch.storage.telegram import TelegramStorage
-from telebatch.utils import clock
+from telebatch.utils import clock, masking
 from telebatch.utils.aio import in_thread
 from telebatch.utils.cache import TTLCache
-from telebatch.utils.masking import Masker
 from telebatch.utils.net import make_session
 from telebatch.utils.system import snapshot
 from telebatch.utils.text import clip
@@ -45,7 +45,9 @@ class App:
     def __init__(self, settings: Settings, remote=None):
         clock.set_zone(settings.timezone)  # first: every log line uses it
         self.settings = settings
-        self.logs = LogSystem(settings.data_dir, settings.log_level, Masker(settings.secrets()))
+        # One masker for log lines, job commands, failures and API answers.
+        masking.mask.set_secrets(settings.secrets())
+        self.logs = LogSystem(settings.data_dir, settings.log_level, masking.mask)
         self.db = Database(settings.db_path)
         if remote is None and settings.mongo_uri:
             from telebatch.db.remote import MongoRemote
@@ -54,6 +56,9 @@ class App:
         self.store = Store(self.db, self.sync)
         self.access = Access(settings, self.store)
         self.sources = Registry.discover(settings.plugins_dir)
+        self.variables = Variables(self.store)
+        self.variables.declare(self.sources.declared())
+        masking.mask.add_redactor(self.variables.redact)
         self.client = None
         self.reporter = None
         self.storage = None
@@ -106,9 +111,11 @@ class App:
         if "restore_pending" not in remember and await self.store.meta_get("restore_pending"):
             await self._retry_restore()
         await self.store.replay_rescue()  # before anything is resumed: no upload twice
+        self._jobs.append(asyncio.create_task(self.variables.load(), name="variables"))
 
         self._http = make_session(self.settings.allow_private_urls)
-        self.scheduler = Scheduler(self.settings, self.store, self.sources, self.storage, self._http, self.cookies_for)
+        self.scheduler = Scheduler(self.settings, self.store, self.sources, self.storage, self._http, self.cookies_for,
+                                   variables=self.variables)
         await self.scheduler.start()
         if self.client:
             from telebatch.bot import client
@@ -278,6 +285,7 @@ class App:
                 LOG.warning("Stopping %s: %s: %s", name, type(e).__name__, e)
         LOG.info("Stopped")
         self.logs.stop()
+        masking.mask.remove_redactor(self.variables.redact)
 
     # ── services used by the bot and the dashboard ──────────────────
     async def user_options(self, user_id: int) -> dict:

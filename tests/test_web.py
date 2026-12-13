@@ -292,6 +292,66 @@ class WebTest(CoreTest):
         await self.call("DELETE", "/api/users/42")
         await self.call("DELETE", "/api/users/42", status=404)
 
+    async def test_variables(self):
+        await self.login()
+        secret = "web-secret-value-0123456789"
+        self.assertEqual((await self.call("GET", "/api/vars"))["entries"], [])
+        await self.call("PUT", "/api/vars", {"name": "X", "value": secret}, header=False, status=403)
+        made = await self.call("PUT", "/api/vars", {"name": "site token", "value": secret, "new": True, "note": "<b>n</b>",
+                                                    "hosts": "https://cdn.example.com/x, example.org", "header": "Authorization:"})
+        self.assertEqual(made["name"], "SITE_TOKEN")
+        row = made["entries"][0]
+        self.assertEqual((row["preview"], row["length"], row["hosts"], row["header"], row["note"], row["set"]),
+                         ("••••6789", len(secret), ["cdn.example.com", "example.org"], "Authorization", "<b>n</b>", True))
+        problems = (
+            ({"name": "SITE_TOKEN", "value": "other-value-1", "new": True}, 409, "exists"),
+            ({"name": "SITE_TOKEN", "hosts": "evil.com"}, 400, "Enter the value again"),
+            ({"name": "SITE_TOKEN", "value": "", "header": "X-Other"}, 400, "Enter the value again"),
+            ({"name": "HDR", "value": "value-1234", "header": "X-A"}, 400, "needed for a header"),
+            ({"name": "BAD", "value": 'a"b'}, 400, "Value:"),
+            ({"name": "BAD", "value": "value-1234", "hosts": "127.0.0.1"}, 400, "not a domain"),
+            ({"name": "1BAD", "value": "value-1234"}, 400, "Name:"),
+            ({"value": "value-1234"}, 400, "Name:"),
+        )
+        for body, status, words in problems:
+            self.assertIn(words, (await self.call("PUT", "/api/vars", body, status=status))["error"], body)
+        changed = await self.call("PUT", "/api/vars", {"name": "SITE_TOKEN", "value": "", "note": "changed",
+                                                       "hosts": "example.org cdn.example.com", "header": "authorization"})
+        self.assertEqual(changed["entries"][0]["note"], "changed")
+        self.assertEqual(self.app.variables.get(0, "SITE_TOKEN"), secret, "no value: the saved one stays")
+        # a link whose host is not listed fails at once and keeps its placeholder
+        await self.call("POST", "/api/submit", {"name": "V", "text": f"A: {self.files}/a.pdf?t={{{{ SITE_TOKEN }}}}"})
+        await self.quiet()
+        failure = (await self.call("GET", "/api/failures"))["failures"][0]
+        self.assertEqual(failure["url"], f"{self.files}/a.pdf?t={{{{SITE_TOKEN}}}}")
+        self.assertIn("variable SITE_TOKEN may not be sent to this link (its domains: example.org", failure["reason"])
+        logging.getLogger("telebatch.test").warning("leaked %s", secret)
+        await asyncio.sleep(0.2)
+        everything = [await self.call("GET", "/api/vars"), await self.call("GET", "/api/logs?since=0"),
+                      await self.call("GET", "/api/failures"), await self.call("GET", "/api/system")]
+        self.assertNotIn(secret, json.dumps(everything) + await self.call("GET", "/api/logs/download"))
+        self.assertIn("leaked <SITE_TOKEN>", json.dumps(everything[1]))
+        # the database does not answer: nothing changes
+        real = self.app.store.set
+
+        async def down(*_):
+            raise OSError("disk")
+        self.app.store.set = down
+        try:
+            self.assertIn("Nothing was changed", (await self.call("PUT", "/api/vars", {"name": "NEW", "value": "value-1234"},
+                                                                  status=503))["error"])
+        finally:
+            self.app.store.set = real
+        self.assertEqual([e["name"] for e in (await self.call("GET", "/api/vars"))["entries"]], ["SITE_TOKEN"])
+        await self.call("DELETE", "/api/vars/site_token")
+        self.assertEqual((await self.call("DELETE", "/api/vars/SITE_TOKEN", status=404))["error"], "That one is already gone.")
+        await self.call("DELETE", "/api/vars/1bad", status=400)
+        # a user's own variables go with their access
+        await self.call("POST", "/api/users", {"id": "42", "note": "Anna"})
+        await self.app.variables.put(42, "MINE", value="mine-value-1234")
+        await self.call("DELETE", "/api/users/42")
+        self.assertEqual(self.app.variables.count(42), 0)
+
     async def test_odd_input(self):
         await self.login()
         for body in ({}, {"text": "no links"}, {"text": "a: https://x/y", "quality": "9999"}):

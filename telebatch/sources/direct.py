@@ -10,6 +10,7 @@ import aiohttp
 
 from telebatch.core.errors import JobError, PermanentError
 from telebatch.core.models import Lane
+from telebatch.core.variables import merge_headers
 from telebatch.sources.base import AUDIO_EXT, DOC_EXT, VIDEO_EXT, FetchContext, Fetched, Source, extension
 from telebatch.utils.aio import in_thread
 from telebatch.utils.net import BlockedURL, check_url
@@ -102,15 +103,18 @@ class DirectSource(Source):
             return self._suffix(response, ctx.url), total
 
     async def _open(self, ctx: FetchContext, headers: dict, timeout) -> aiohttp.ClientResponse:
-        """Follow redirects by hand so that every hop passes the guard."""
+        """Follow redirects by hand so that every hop passes the guard, and
+        gets the headers of variables for its own host only: a redirect to a
+        host no variable lists loses them. The source's own headers win."""
         url = ctx.url
         for _ in range(MAX_REDIRECTS):
             try:
                 check_url(url, ctx.settings.allow_private_urls)
             except BlockedURL as e:
                 raise PermanentError(str(e)) from None
+            hop = merge_headers(ctx.headers_for(url), headers)
             try:
-                response = await ctx.http.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+                response = await ctx.http.get(url, headers=hop, timeout=timeout, allow_redirects=False)
             except aiohttp.ClientConnectorError as e:
                 cause = getattr(e, "os_error", None) or e.__cause__ or e
                 blocked = "private network" in str(cause)  # GuardedResolver's refusal

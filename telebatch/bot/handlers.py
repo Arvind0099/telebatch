@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from telebatch.bot import views
 from telebatch.bot.access import Level
 from telebatch.bot.router import button, command, help_text, keyboard, no_access
 from telebatch.core.batchfile import ParsedBatch, batch_name, parse_batch
+from telebatch.core.variables import SHARED, VarError, clean_hosts, clean_name
 from telebatch.db.store import StoreError
 from telebatch.storage.telegram import flood_seconds
 from telebatch.utils import clock, proc
@@ -409,6 +411,165 @@ async def thumb(app, message, args) -> None:
     await message.reply_text("🖼 Thumbnail saved.")
 
 
+# ── variables ───────────────────────────────────────────────────────
+# A value arrives on the second line of the command's own message, and that
+# message is deleted at once. Replies are built from describe() only, so they
+# never contain a value, and they never repeat what was typed in its place.
+VAR_HELP = ("<code>/var NAME site.com [Header]</code> with the value on the second line of the same message "
+            "saves your own variable (<code>-</code> instead of a domain: only for plugins). "
+            "<code>/var NAME</code> shows it, <code>/var NAME delete</code> removes it.")
+VAR_ROOM = 3300  # characters for the lists; Telegram takes 4096 per message
+
+
+@command("vars", "Your tokens and variables", Level.USER)
+async def vars_command(app, message, args) -> None:
+    user_id = message.from_user.id
+    owner = await app.access.level(user_id) >= Level.OWNER
+    own = [_var_line(e, True) for e in app.variables.describe(user_id)]
+    shared = [_var_line(e, owner) for e in app.variables.describe(SHARED) if e["set"] or owner]
+    own, room = _fit(own, VAR_ROOM // 2)
+    shared, _ = _fit(shared, VAR_ROOM - room)
+    lines = ["🔑 <b>Your variables</b>", *own, "", "🌐 <b>Shared</b>", *shared, "",
+             "Write <code>{{NAME}}</code> in a link of one of its domains; your own one wins over a "
+             "shared one of the same name.", VAR_HELP]
+    await message.reply_text("\n".join(lines))
+
+
+@command("var", "Save, show or remove your own variable", Level.USER, "NAME [domains] [Header]")
+async def var_command(app, message, args) -> None:
+    await _var(app, message, args, message.from_user.id)
+
+
+@command("sharedvar", "Variables every batch may use", Level.OWNER, "NAME [domains] [Header]")
+async def sharedvar_command(app, message, args) -> None:
+    await _var(app, message, args, SHARED)
+
+
+async def _var(app, message, args: str, scope: int) -> None:
+    first, newline, value = _var_args(message, args).partition("\n")
+    words = first.split()
+    deleting = len(words) == 2 and words[1].lower() in ("delete", "remove") and not newline
+    saving = bool(newline) or (len(words) > 1 and not deleting)
+    if saving and not await _drop(message):  # it may hold the value: gone before anything else
+        await message.reply_text("⚠️ I could not delete your message. Please delete it yourself: it holds the value.")
+    command_name = "sharedvar" if scope == SHARED else "var"
+    try:
+        if not words:
+            if scope == SHARED:
+                await _shared_list(app, message)
+            else:
+                await message.reply_text(VAR_HELP)
+            return
+        name = clean_name(words[0])
+        by = f"owner:{message.from_user.id}" if scope == SHARED else f"user:{message.from_user.id}"
+        if deleting:
+            gone = await app.variables.delete(scope, name, by)
+            await message.reply_text(f"🗑 <code>{name}</code> removed." if gone else f"<code>{name}</code> is not set.")
+        elif not saving:
+            await message.reply_text(_var_details(app, scope, name))
+        else:
+            if len(words) > 3:
+                raise VarError("Too many words: the value goes on the second line of the message.")
+            hosts = header = None
+            if len(words) > 1:
+                hosts, header = _typed_hosts(words[1]), words[2] if len(words) > 2 else ""
+            if not value.strip() and not app.variables.exists(scope, name):
+                raise VarError(f"Put the value on the second line of the same message: /{command_name} "
+                               f"{name} {', '.join(hosts) if hosts else 'site.com'}, a line break, the value.")
+            await app.variables.put(scope, name, value=value.strip() or None, hosts=hosts, header=header, by=by)
+            await message.reply_text(_var_saved(app, scope, name))
+    except StoreError as e:  # VarError, NotSaved: their texts never hold a value
+        await message.reply_text(f"⚠️ {escape(str(e))}")
+
+
+def _var_args(message, args: str) -> str:
+    """What follows the command, with a line break right after it kept: the
+    dispatcher's strip() would turn "/var" + a value on line 2 into a name."""
+    text = message.text or ""
+    found = re.match(r"/\S+[ \t]*", text)
+    return text[found.end():].rstrip() if found else args
+
+
+def _typed_hosts(text: str) -> list[str]:
+    try:
+        return clean_hosts(text)
+    except VarError:
+        # Not the usual message: a value typed into this place would be repeated.
+        raise VarError("Domain: up to 10, written like site.com,cdn.site.com (or - for none). "
+                       "The value goes on the second line.") from None
+
+
+async def _drop(message) -> bool:
+    try:
+        await message.delete()
+        return True
+    except Exception:
+        return False
+
+
+async def _shared_list(app, message) -> None:
+    rows, _ = _fit([_var_line(e, True) for e in app.variables.describe(SHARED)], VAR_ROOM)
+    lines = ["🌐 <b>Shared variables</b>", *rows, "",
+             VAR_HELP.replace("/var ", "/sharedvar ").replace("your own", "a shared")]
+    await message.reply_text("\n".join(lines))
+
+
+def _fit(lines: list[str], room: int) -> tuple[list[str], int]:
+    """As many lines as fit into `room` characters, then how many more."""
+    used = 0
+    for i, line in enumerate(lines):
+        if used + len(line) + 1 > room - 40:
+            return [*lines[:i], f"<i>… and {len(lines) - i} more</i>"], used
+        used += len(line) + 1
+    return lines or ["<i>none</i>"], used
+
+
+def _where(e: dict) -> str:
+    if not e["hosts"]:
+        return "no domain: only for plugins"
+    return clip(", ".join(e["hosts"]), 90) + (f" · header {e['header']}" if e["header"] else "")
+
+
+def _var_line(e: dict, show_value: bool) -> str:
+    state = ((f"{e['preview']} · {e['length']}" if show_value else "set") if e["set"] else "not set")
+    label = f" ({clip(e['label'], 40)})" if e["label"] else ""
+    return f"<code>{escape(e['name'])}</code>{escape(label)} {escape(state)} — {escape(_where(e))}"
+
+
+def _find(app, scope: int, name: str) -> dict | None:
+    return next((e for e in app.variables.describe(scope) if e["name"] == name and e["set"]), None)
+
+
+def _var_details(app, scope: int, name: str) -> str:
+    e = _find(app, scope, name)
+    if not e:
+        shared = _find(app, SHARED, name) if scope != SHARED else None
+        if shared:
+            return (f"You have no <code>{name}</code> of your own; the shared one is used "
+                    f"({escape(_where(shared))}).")
+        return f"<code>{name}</code> is not set.\n\n{VAR_HELP}"
+    lines = [f"🔑 <code>{name}</code>" + (f" — {escape(e['label'])}" if e["label"] else ""),
+             f"Value: {escape(e['preview'])} ({e['length']} characters)", f"Domains: {escape(_where(e))}"]
+    if e["help"]:
+        lines.append(escape(e["help"]))
+    if e["note"]:
+        lines.append(f"Note: {escape(e['note'])}")
+    if e["updated"]:
+        lines.append(f"Changed: {escape(clock.stamp(e['updated']))}")
+    if e["hosts"]:
+        lines.append(f"Write <code>{{{{{name}}}}}</code> in links of those sites.")
+    return "\n".join(lines)
+
+
+def _var_saved(app, scope: int, name: str) -> str:
+    e = _find(app, scope, name) or {"preview": "", "length": 0, "hosts": [], "header": ""}
+    text = f"✅ <code>{name}</code> saved ({escape(e['preview'])} · {e['length']} characters) "
+    if not e["hosts"]:
+        return text + "with no domain: only plugins can use it."
+    text += f"for {escape(', '.join(e['hosts']))}" + (f" · header {escape(e['header'])}" if e["header"] else "")
+    return text + f".\nWrite <code>{{{{{name}}}}}</code> in links of those sites."
+
+
 # ── administration ──────────────────────────────────────────────────
 @command("stats", "Server, library and sync", Level.SUDO)
 async def stats(app, message, args) -> None:
@@ -447,7 +608,16 @@ async def deny(app, message, args) -> None:
     user_id, _ = _who(message, args)
     removed = await app.access.deny(user_id)
     stopped = await app.scheduler.cancel_user(user_id) if removed else 0
-    await message.reply_text(f"🚫 Removed, {stopped} file(s) stopped." if removed else "That id has no access anyway.")
+    if not removed:
+        await message.reply_text("That id has no access anyway.")
+        return
+    note = ""
+    try:  # their own variables go with the access
+        if await app.variables.drop_scope(user_id):
+            note = " Their own variables are deleted."
+    except StoreError:
+        note = " Their own variables could not be deleted now (the database did not answer)."
+    await message.reply_text(f"🚫 Removed, {stopped} file(s) stopped.{note}")
 
 
 def _who(message, args: str) -> tuple[int, str]:

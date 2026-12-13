@@ -17,12 +17,18 @@ class MySite(Source):
 | `fetch(ctx)` | yes | write into `ctx.work_dir`, return `Fetched(path)` |
 | `lane(url)` | no | `Lane.LIGHT` for small files; default `HEAVY` |
 | `identity(url)` | no | two links with the same identity are the same file. Use the site's own id if it has one |
+| `variables` | no | a tuple of `VarSpec`: tokens or keys this source needs (see below) |
+
+`score`, `lane` and `identity` see the link as written, with its `{{NAME}}` placeholders;
+only `fetch` gets it filled in (`ctx.url`).
 
 `ctx` offers
 
 | | |
 |---|---|
-| `ctx.url`, `ctx.job.quality`, `ctx.job.title` | what is wanted |
+| `ctx.url`, `ctx.job.quality`, `ctx.job.title` | what is wanted. `ctx.url` has its `{{NAME}}` filled in and may hold a secret: don't log it yourself (`ctx.run` masks the command). `ctx.job.url` keeps the placeholders |
+| `ctx.headers_for(url=None)` | the headers variables send to that address (default `ctx.url`), `{}` for hosts no variable lists. Ask again for every address you contact and follow redirects yourself, as `sources/direct.py` does (aiohttp would pass the headers on to the next host); your own headers should win (`merge_headers(auto, own)` from `telebatch.core.variables`) |
+| `ctx.var("NAME")` | the value of a variable for this user (their own, else the shared one), `""` when not set |
 | `ctx.http` | a shared aiohttp session that refuses private networks |
 | `ctx.target("mp4")` | a clean path for the result |
 | `await ctx.run([...])` | run a program: timeouts, kill on cancel and the failure log are taken care of |
@@ -39,6 +45,34 @@ Raise
 | `UnsupportedURL("reason")` | not mine after all: the next source may try |
 
 The reason is shown to people; put tool output into the second argument (`detail`).
+
+## Tokens and keys
+
+Don't put a site's token into an environment variable or the code. Declare it, and the
+owner sets it on the dashboard (*System → Variables*) or with `/sharedvar NAME -` plus
+the value on the second line; users may keep their own with `/var`:
+
+```python
+from telebatch.sources import Source, VarSpec
+
+class MySite(Source):
+    name = "mysite"
+    variables = (VarSpec("MYSITE_KEY", "MySite API key", "From your account page"),)
+
+    async def fetch(self, ctx):
+        key = ctx.var("MYSITE_KEY")
+        if not key:
+            raise PermanentError("MYSITE_KEY is not set (System → Variables)")
+```
+
+`VarSpec(name, label, help, secret=True, clean=None)`: `clean(value)` may tidy what was
+typed or raise `ValueError` with a message that does **not** contain the value. It runs again
+at every start on the stored value, so it must accept its own output.
+`secret=False` is for harmless values (a page address): shown in full, not masked.
+Declared variables are only for code; they never go into links or headers. Values are
+masked as `<NAME>` in logs, commands and failures, but a value you transform yourself
+(base64, signatures) is not: keep such text out of logs and errors. More in
+[VARIABLES.md](VARIABLES.md).
 
 A plugin that fails to load is logged and skipped. Plugins run inside the bot with all
 its rights, so only use code you trust.

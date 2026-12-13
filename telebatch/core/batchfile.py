@@ -13,9 +13,15 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote, urlsplit
 
 from telebatch.core.models import Item
+from telebatch.core.variables import PLACEHOLDER as _PLACEHOLDER
 from telebatch.utils.text import clip
 
 _LINK = re.compile(r"https?://\S+", re.I)
+
+
+def tighten_placeholders(line: str) -> str:
+    """"{{ NAME }}" → "{{NAME}}": the space would end the link."""
+    return _PLACEHOLDER.sub(r"{{\1}}", line) if "{{" in line else line
 
 
 @dataclass
@@ -27,7 +33,8 @@ class ParsedBatch:
 
 def title_from_url(url: str) -> str:
     parts = urlsplit(url)
-    last = unquote(parts.path.rstrip("/").rsplit("/", 1)[-1])
+    path = _PLACEHOLDER.sub("", parts.path)  # a {{NAME}} is no title
+    last = unquote(re.sub(r"/+", "/", path).rstrip("/").rsplit("/", 1)[-1])
     return clip(re.sub(r"\.[a-z0-9]{2,5}$", "", last, flags=re.I) or parts.hostname or "file", 150)
 
 
@@ -37,7 +44,7 @@ def parse_batch(data: bytes | str, filename: str = "", limit: int = 5000) -> Par
     seen: set[str] = set()
 
     def add(title: str, url: str, where: str) -> None:
-        url = url.strip().strip("<>\"'")
+        url = tighten_placeholders(url.strip().strip("<>\"'"))
         try:
             valid = urlsplit(url).scheme in ("http", "https") and bool(urlsplit(url).hostname)
         except ValueError:
@@ -63,7 +70,7 @@ def parse_batch(data: bytes | str, filename: str = "", limit: int = 5000) -> Par
                 result.problems.append(f"not valid JSON: {e}")
                 return result
     for number, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
+        line = tighten_placeholders(raw.strip())
         if not line or line.startswith("#"):
             continue
         links = list(_LINK.finditer(line))

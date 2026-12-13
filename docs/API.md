@@ -28,7 +28,10 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/system` | | sync, backup, users, settings, `clock`, `database` |
 | POST | `/api/backup` | `force` (optional) | `link`, `size`; 400 with the reason while the library file is damaged or a restore is pending (`force: true` overrides only the latter) |
 | POST | `/api/users` | `id`, `note` | |
-| DELETE | `/api/users/{id}` | | `cancelled` |
+| DELETE | `/api/users/{id}` | | `cancelled` (their own variables are deleted too) |
+| GET | `/api/vars` | | `entries` (the shared variables, never a value), `loaded` |
+| PUT | `/api/vars` | `name`, `value`, `hosts`, `header`, `note`, `new` | `name`, `entries` |
+| DELETE | `/api/vars/{name}` | | `entries` |
 
 Times in answers are Unix seconds (UTC). The dashboard formats them in the bot's
 `TIMEZONE`, which `/api/system` names in `clock`: `zone`, `label` (`IST`), `offset`
@@ -41,3 +44,11 @@ start).
 
 Status codes: 400 bad input, 401 sign in, 403 missing header, 404 gone, 409 already
 done, 429 too many sign-in attempts, 503 starting (or the library is still loading).
+
+Variables are write-only. An entry of `/api/vars` is `name`, `scope`, `declared` (by a
+plugin), `set`, `secret`, `label`, `help`, `preview` (`••••` plus the last 4 characters
+of values with 16 or more), `length`, `hosts`, `header`, `note`, `updated`. In `PUT`, a
+field left out stays as it is; `value` may be left out (or empty) only while `hosts`
+(compared as a set) and `header` stay the same. `hosts` is a list or a text with commas
+or spaces. `new: true` answers 409 if the name exists; a database that did not answer
+gives 503 and changes nothing. See [VARIABLES.md](VARIABLES.md).

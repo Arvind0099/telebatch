@@ -517,6 +517,24 @@ class Store:
                                               "WHERE id = ?", (time.time(), key)) and None)
         self._kv.put(key, (None,))
 
+    async def items(self, prefix: str) -> dict[str, Any]:
+        """Every live key/value row whose key starts with `prefix` (exactly,
+        case included). Read from SQLite each time, not cached."""
+        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        rows = await self.db.rows("SELECT id, value FROM kv WHERE id LIKE ? ESCAPE '\\' AND deleted = 0",
+                                  (pattern,))
+        out: dict[str, Any] = {}
+        for row in rows:
+            if not row["id"].startswith(prefix):  # LIKE ignores case
+                continue
+            try:
+                value = json.loads(row["value"])
+            except ValueError:
+                continue
+            if value is not None:
+                out[row["id"]] = value
+        return out
+
     # ── the library file: state, rescue journal ────────────────────
     async def meta_get(self, key: str) -> str:
         """Local bookkeeping (never synced, never in a backup)."""

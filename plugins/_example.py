@@ -5,12 +5,16 @@ from urllib.parse import urlsplit
 
 from telebatch.core.errors import JobError, PermanentError
 from telebatch.core.models import Lane
-from telebatch.sources import FetchContext, Fetched, Source
+from telebatch.core.variables import merge_headers
+from telebatch.sources import FetchContext, Fetched, Source, VarSpec
 from telebatch.utils.aio import in_thread
 
 
 class MySite(Source):
     name = "mysite"
+    # Keys or tokens this source needs: the owner sets them on the dashboard
+    # (System -> Variables) or with /sharedvar. Read them with ctx.var().
+    variables = (VarSpec("MYSITE_KEY", "MySite key", "From your account page on files.example.com"),)
 
     def score(self, url: str) -> int:
         # 0 = not mine, 90+ = made for this site
@@ -21,7 +25,15 @@ class MySite(Source):
 
     async def fetch(self, ctx: FetchContext) -> Fetched:
         ctx.progress.start("Downloading")
-        async with ctx.http.get(ctx.url) as response:
+        key = ctx.var("MYSITE_KEY")  # "" when nobody has set it
+        if not key:
+            raise PermanentError("MYSITE_KEY is not set (System -> Variables on the dashboard)")
+        # Headers of variables for this host, then your own (yours win). No
+        # automatic redirects: the next host would get the same headers.
+        headers = merge_headers(ctx.headers_for(ctx.url), {"X-Api-Key": key})
+        async with ctx.http.get(ctx.url, headers=headers, allow_redirects=False) as response:
+            if 300 <= response.status < 400:
+                raise PermanentError("the site sent the file somewhere else")
             if response.status == 404:
                 raise PermanentError("the file does not exist")  # no retry
             if response.status != 200:

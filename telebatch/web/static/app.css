@@ -179,3 +179,7 @@ dialog h3{font-size:18px;letter-spacing:-.02em;margin-bottom:6px}dialog p{margin
   .vrow{padding:10px 12px;gap:8px}.vrow .res{display:none}.dhead,.dtools,.dfoot{padding-left:12px;padding-right:12px}.ln{grid-template-columns:1fr;padding:6px 12px}.lines{height:calc(100vh - 420px)}
 }
 @media (prefers-reduced-motion:reduce){*,::view-transition-group(*){animation:none!important;transition:none!important}}
+
+/* variables (System page) */
+.vhelp{margin:6px 0 2px}.varrow{align-items:flex-start}.varrow .vname{gap:8px;margin-bottom:2px}.vacts{flex:none;gap:6px}
+@media (max-width:640px){.varrow>.grow{flex-basis:100%;order:0}.vacts{width:100%;justify-content:flex-end}}

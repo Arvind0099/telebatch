@@ -37,12 +37,17 @@ waits (`Database.OPEN_WAIT`, 25 s) and then raises `NotReady`: the dashboard ans
 | `batch_stats` | number of files per batch, kept by triggers | – |
 | `queue` | unfinished work; `owner` is the process that runs it | yes |
 | `failures` | what failed and why, newest 3,000 | yes |
-| `kv` | settings, users, thumbnails, cookies | yes |
+| `kv` | settings, users, thumbnails, cookies, variables | yes |
 | `events` | how every file ended, newest 5,000 | – |
 | `items_fts` | full-text index of titles (if SQLite has FTS5) | – |
 | `outbox`, `meta` | bookkeeping of the sync | – |
 
 Triggers fill `batch_stats`, `items_fts` and `outbox`, so no code path can forget them.
+
+`kv` keys that start with `secret:` (the cookie file, `secret:vars` with the shared
+variables, `secret:vars:<user id>` with a user's own) are synced to MongoDB but never
+go into a Telegram backup. On a new disk they come back only from MongoDB, so the
+variables are loaded after its first pull (`SyncEngine.ready`).
 
 ## Sync rules
 

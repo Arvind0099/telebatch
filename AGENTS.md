@@ -16,6 +16,13 @@ changing the scheduler or the database. Run `python -m pytest` and `ruff check .
 - Settings only through `config.py`; no default credentials; secrets never in logs,
   backups or messages.
 - Bot texts are HTML: escape everything. Dashboard: `esc()` everything.
+- Variables (`core/variables.py`, docs/VARIABLES.md): a link's `{{NAME}}` is filled in only
+  in `Scheduler._fetch` into `FetchContext.url`; `job.url`, the queue, failures and the
+  library keep the placeholder. Never log, return or store a value: panels get
+  `describe()`, and text that is logged or shown goes through `utils.masking.mask` (one
+  masker: deployment secrets + the variables' `redact`). Values go only to their listed
+  domains (headers checked per redirect hop); re-pointing a saved value needs the value.
+  Variables are `secret:vars*` kv rows (never in a backup); don't move them into `user:<id>`.
 - Times are stored as Unix seconds (UTC) and the JSON API sends numbers. Text for people
   goes through `utils/clock.py` (`clock.stamp(ts)`, `clock.fmt(ts, pattern)`) or, in the
   browser, `when()` / `clockTime()` / `fullTime()` from `core.js`. Never `time.strftime`,

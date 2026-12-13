@@ -12,6 +12,7 @@ telebatch/
     models.py      Job, Run (a submitted batch), Progress, Outcome
     scheduler.py   decides what runs; every job ends exactly once
     batchfile.py   parsing, pure functions
+    variables.py   {{NAME}} in links, headers for listed domains, values never shown
     errors.py      permanent or transient? what does the user read?
   sources/         link → file on disk (plugins)
   storage/         file → Telegram channel (or a folder in demo mode)
@@ -61,6 +62,9 @@ telebatch/
 | A start resumes only queue rows of earlier processes (`queue.owner`) | a batch sent while the bot boots would run twice, and its running file would be blamed for a crash |
 | An upload Telegram accepted is recorded even when SQLite fails: rescue journal, and MongoDB directly | the outbox lives inside the file that failed |
 | A backup is checked before it is pinned, and never made while the file is damaged or a restore is pending | the pinned backup is what every fresh disk restores |
+| A link's `{{NAME}}` is filled in only in `Scheduler._fetch`, into `FetchContext.url`; `job.url` keeps it | nothing stored or shown holds a value, and a new token doesn't change a file's identity |
+| A variable goes only to the domains listed with it, with the host read strictly before filling; headers are checked again at every redirect | batch files come from other people: a line pointing at their server must not receive your token |
+| Text that is logged or shown passes the one masker, `utils.masking.mask` (deployment secrets, then the variables' values, then the rules) | a value known only at runtime has to be hidden in logs, commands and failures too |
 
 ## Stopping
 
@@ -83,5 +87,11 @@ never blamed.
   comes after `--`.
 * Cookies are stored under a `secret:` key: never logged, never in a backup. With
   MongoDB they are in your MongoDB.
+* Variables (tokens and keys, [VARIABLES.md](VARIABLES.md)) are stored the same way.
+  They are filled into links and sent as headers only for the domains listed with
+  them, can be written but never read back (the dashboard and the bot get
+  `describe()`, never a value), changing their domains needs the value again, and
+  every value is replaced by `<NAME>` in logs, commands and failures. yt-dlp passes
+  headers on to every host it contacts during that download: list only trusted sites.
 * Dashboard: signed, stateless sessions; a custom header against cross-site requests;
   a strict content security policy; every value is escaped.

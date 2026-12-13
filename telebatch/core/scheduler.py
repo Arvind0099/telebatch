@@ -35,6 +35,7 @@ import aiohttp
 from telebatch.config import Settings
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
 from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
+from telebatch.core.variables import Variables
 from telebatch.db.integrity import is_damage
 from telebatch.db.store import Store
 from telebatch.sources import FetchContext, Fetched, Registry
@@ -81,9 +82,11 @@ class LaneQueue:
 class Scheduler:
     def __init__(self, settings: Settings, store: Store, sources: Registry, storage: Storage,
                  http: aiohttp.ClientSession,
-                 cookies: Callable[[Path], Awaitable[Path | None]] | None = None):
+                 cookies: Callable[[Path], Awaitable[Path | None]] | None = None,
+                 variables: Variables | None = None):
         self.settings, self.store, self.sources, self.storage = settings, store, sources, storage
         self._http, self._cookies = http, cookies
+        self.variables = variables                  # {{NAME}} in links, automatic headers
         self.runs: dict[str, Run] = {}              # active batches
         self.finished: deque[Run] = deque(maxlen=KEEP_FINISHED)
         self.on_finished: list[Callable[[Run], Awaitable[None]]] = []
@@ -314,6 +317,7 @@ class Scheduler:
             await self._fail(job, e)
 
     async def _fetch(self, job: Job) -> tuple[Fetched, str]:
+        url = await self._filled(job)
         candidates = self.sources.candidates(job.url)
         if not candidates:
             raise PermanentError("no source can handle this link")
@@ -323,7 +327,8 @@ class Scheduler:
                 work_dir = self._work_dir(job)
                 await in_thread(_fresh_dir, work_dir)
                 context = FetchContext(job, work_dir, self.settings, self._http,
-                                       await self._cookies(work_dir) if self._cookies else None)
+                                       await self._cookies(work_dir) if self._cookies else None,
+                                       filled_url=url, variables=self.variables)
                 try:
                     async with asyncio.timeout(self.settings.job_timeout + 60):
                         fetched = await source.fetch(context)
@@ -346,6 +351,18 @@ class Scheduler:
                     job.progress.start("Retrying")
                     await asyncio.sleep(wait)
         raise last
+
+    async def _filled(self, job: Job) -> str:
+        """The link with its {{NAME}}s filled in, for the download only: job.url
+        keeps them, so no value is stored or shown and the file's identity
+        doesn't change with a token. A link that can't be filled fails at once."""
+        if self.variables is None:
+            return job.url
+        if not await self.variables.usable():  # loaded after the first MongoDB pull
+            raise JobError("the variables could not be read from the database")
+        if problem := self.variables.problem(job.user_id, job.url):
+            raise PermanentError(problem)
+        return self.variables.expand(job.user_id, job.url)
 
     async def _upload_worker(self, job: Job, fetched: Fetched, source: str) -> None:
         try:
@@ -449,7 +466,7 @@ class Scheduler:
 
     async def _fail(self, job: Job, error: BaseException) -> None:
         if isinstance(error, JobError):
-            job.detail, job.command = mask(error.detail), error.command or job.command
+            job.detail, job.command = mask(error.detail), mask(error.command or job.command)
         else:
             job.detail = mask(f"{type(error).__name__}: {error}")
         # Shielded: a cancel in the middle must not leave it half recorded.

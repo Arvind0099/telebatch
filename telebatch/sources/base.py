@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
@@ -15,6 +16,7 @@ import aiohttp
 from telebatch.config import Settings
 from telebatch.core.errors import JobError, PermanentError
 from telebatch.core.models import Job, Lane
+from telebatch.core.variables import VarSpec
 from telebatch.utils import proc
 from telebatch.utils.masking import mask
 from telebatch.utils.text import safe_name
@@ -64,10 +66,28 @@ class FetchContext:
     settings: Settings
     http: aiohttp.ClientSession
     cookies_file: Path | None = None
+    filled_url: str = ""          # job.url with its {{NAME}}s filled in (the scheduler does that)
+    variables: Any = None         # the bot's Variables (core/variables.py), or None
 
     @property
     def url(self) -> str:
-        return self.job.url
+        """The link to download. Unlike job.url (which keeps its {{NAME}}
+        placeholders and is what is stored and shown) it may hold secret
+        values: don't log it yourself; ctx.run() masks the command."""
+        return self.filled_url or self.job.url
+
+    def headers_for(self, url: str | None = None) -> dict[str, str]:
+        """The headers variables add for this user's request to `url`
+        (default: ctx.url). Empty for hosts no variable lists. Your own
+        headers should win: merge them last (variables.merge_headers)."""
+        if self.variables is None:
+            return {}
+        return self.variables.headers_for(self.job.user_id, url or self.url)
+
+    def var(self, name: str) -> str:
+        """A variable's value for this job's user (their own, else the shared
+        one); "" when it is not set. Declare it in Source.variables."""
+        return self.variables.get(self.job.user_id, name) if self.variables is not None else ""
 
     @property
     def progress(self):
@@ -96,6 +116,9 @@ class Source(ABC):
     """Subclass, set `name`, implement `score` and `fetch`."""
 
     name: str = ""
+    # Values this source needs (a site token, an API key), set by the owner on
+    # the dashboard or with /sharedvar and read with ctx.var(NAME).
+    variables: tuple[VarSpec, ...] = ()
 
     @abstractmethod
     def score(self, url: str) -> int:

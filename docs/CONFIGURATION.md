@@ -4,6 +4,10 @@ Settings come from environment variables; a `.env` file in the working folder is
 read too (real variables win). All problems are reported together at start-up.
 `python -m telebatch check` tests everything, including Telegram and MongoDB.
 
+Tokens and keys that downloads need (a CDN token, an `Authorization` value) are not
+settings: they are variables, saved while the bot runs and bound to their domains.
+See [VARIABLES.md](VARIABLES.md).
+
 ## Required
 
 | Name | Meaning |

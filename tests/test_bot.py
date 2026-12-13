@@ -13,6 +13,7 @@ from telebatch.bot.access import Access, Level
 from telebatch.bot.reporter import Reporter
 from telebatch.core.batchfile import parse_batch
 from telebatch.core.models import Job, Lane, Outcome, Run, State
+from telebatch.core.variables import Variables
 from telebatch.db.sqlite import STARTING, NotReady
 from telebatch.storage.telegram import TelegramStorage, message_link
 from telebatch.utils import clock
@@ -111,6 +112,8 @@ class BotTest(CoreTest):
             settings=replace(self.c.settings, owner_ids=(OWNER,), sudo_ids=(SUDO,)), store=self.c.store,
             scheduler=self.c.scheduler, sync=self.c.sync, client=client, pending=TTLCache(60), last_query=TTLCache(60), deliveries={})
         app.access = Access(app.settings, self.c.store)
+        app.variables = self.c.scheduler.variables = Variables(self.c.store)
+        await app.variables.load()
         for name in ("user_options", "save_user_options", "thumb_path", "announce", "resume"):
             setattr(app, name, getattr(App, name).__get__(app))
 
@@ -309,6 +312,72 @@ class BotTest(CoreTest):
         self.assertIsNone(await self.say("/cookies", SUDO))
         path = await App.cookies_for(self.app, self.folder)
         self.assertIn("supersecret", path.read_text())
+
+    async def test_variables_are_deleted_and_never_echoed(self):
+        secret = "tok-1234567890-abcdef"
+
+        async def send(text, user=USER):
+            message = Message(self.client, text, user)
+            self.client.replies.clear()
+            await router.dispatch_command(self.app, message)
+            text = "\n".join(r.text for r in self.client.replies)
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret.upper(), text)
+            return message, text
+
+        message, reply = await send(f"/var site_token site.com,cdn.site.com Authorization\n  {secret}  ")
+        self.assertIn(message, self.client.deleted, "the message with the value is gone at once")
+        self.assertIn("<code>SITE_TOKEN</code> saved (••••cdef · 21 characters) for site.com, cdn.site.com", reply)
+        self.assertIn("header Authorization", reply)
+        self.assertIn("{{SITE_TOKEN}}", reply)
+        self.assertEqual(self.app.variables.get(USER, "SITE_TOKEN"), secret)
+        self.assertEqual(self.app.variables.headers_for(USER, "https://cdn.site.com/a"), {"Authorization": secret})
+        self.assertEqual(self.app.variables.get(SUDO, "SITE_TOKEN"), "", "personal: for its owner only")
+        # mistakes are answered without repeating what was typed
+        for text, answer in ((f"/var TOKEN {secret}", "Domain: up to 10"), (f"/var TOKEN site.com X-Key {secret}", "Too many"),
+                             (f"/var \n{secret}", "/var NAME site.com"), (f"/var TOKEN site.com\n{secret}\nmore", "line breaks"),
+                             ("/var TOKEN site.com", "second line"), (f"/var 1x site.com\n{secret}", "Name:")):
+            message, reply = await send(text)
+            self.assertIn(message, self.client.deleted, text)
+            self.assertIn(answer, reply, text)
+        self.assertEqual(self.app.variables.count(USER), 1)
+        # changing where it goes needs the value again; the note-free re-save of the same target does not
+        _, reply = await send("/var site_token evil.com Authorization")
+        self.assertIn("Enter the value again", reply)
+        _, reply = await send("/var site_token cdn.site.com,site.com Authorization")
+        self.assertIn("saved", reply)
+        details = (await self.say("/var site_token")).text
+        self.assertIn("Value: ••••cdef (21 characters)", details)
+        self.assertNotIn(secret, details)
+        # shared ones: the owner's command; users see only that one is set
+        self.assertIsNone(await self.say("/sharedvar CDN cdn.example.com\nshared-value-123", USER))
+        _, reply = await send("/sharedvar cdn cdn.example.com\nshared-value-123", OWNER)
+        self.assertIn("<code>CDN</code> saved (••••-123", reply)
+        listed = (await self.say("/vars")).text
+        self.assertIn("<code>SITE_TOKEN</code> ••••cdef · 21", listed)
+        self.assertIn("<code>CDN</code> set — cdn.example.com", listed)
+        self.assertNotIn("shared-value-123", listed)
+        self.assertIn("<code>CDN</code> ••••-123 · 16", (await self.say("/vars", OWNER)).text)
+        self.assertIn("CDN", (await self.say("/sharedvar", OWNER)).text)
+        self.assertIn("removed", (await self.say("/sharedvar CDN delete", OWNER)).text)
+        self.assertIn("is not set", (await self.say("/sharedvar CDN delete", OWNER)).text)
+        # access taken away: their own variables go with it
+        self.assertIn("Their own variables are deleted", (await self.say(f"/deny {USER}", SUDO)).text)
+        self.assertEqual((self.app.variables.count(USER), self.app.variables.get(USER, "SITE_TOKEN")), (0, ""))
+        self.assertIsNone(await self.c.store.get(f"secret:vars:{USER}"))
+
+    async def test_long_variable_lists_fit_one_message(self):
+        for i in range(20):
+            await self.app.variables.put(USER, f"MY_{i:02d}_{'X' * 30}", value=f"value-{i:04d}-long-enough",
+                                         hosts=" ".join(f"host{j}.example-domain.com" for j in range(10)), header="X-Key")
+        for i in range(60):
+            await self.app.variables.put(0, f"SHARED_{i:02d}_{'Y' * 28}", value=f"shared-{i:04d}-long-enough",
+                                         hosts=" ".join(f"cdn{j}.example-domain.com" for j in range(10)))
+        for user in (USER, OWNER):
+            text = (await self.say("/vars", user)).text
+            self.assertLess(len(text), 4096)
+            self.assertIn("more</i>", text)
+        self.assertLess(len((await self.say("/sharedvar", OWNER)).text), 4096)
 
     async def test_errors_do_not_leak(self):
         async def broken(app, message, args):

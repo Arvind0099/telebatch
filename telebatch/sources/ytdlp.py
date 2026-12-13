@@ -6,13 +6,16 @@ its memory is given back when it ends, and a cancel kills it at once.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL
 from telebatch.sources.base import FetchContext, Fetched, Source, canonical_url, extension
+from telebatch.utils.aio import in_thread
 from telebatch.utils.masking import mask
 from telebatch.utils.net import BlockedURL, check_host
 
@@ -69,7 +72,7 @@ class YtDlpSource(Source):
         video = youtube_id(url)
         return f"youtube:{video}" if video else canonical_url(url)
 
-    def command(self, ctx: FetchContext) -> list[str]:
+    def command(self, ctx: FetchContext, extra: Sequence[str] = ()) -> list[str]:
         s = ctx.settings
         argv = [
             sys.executable, "-m", "yt_dlp",
@@ -91,7 +94,24 @@ class YtDlpSource(Source):
             argv += ["--max-filesize", f"{s.max_file_mb}M"]
         if ctx.cookies_file:
             argv += ["--cookies", str(ctx.cookies_file.resolve())]
-        return [*argv, "--", ctx.url]  # "--": a link can never become an option
+        return [*argv, *extra, "--", ctx.url]  # "--": a link can never become an option
+
+    @staticmethod
+    def header_config(work_dir: Path, headers: dict[str, str]) -> list[str]:
+        """Headers of variables (ctx.headers_for()) as a private config file:
+        not in the command line, which every process can see and which is
+        stored with the job. yt-dlp sends them with EVERY request of the
+        download, to other hosts as well (extractor APIs, CDNs, redirects):
+        list only sites you trust as a variable's domains."""
+        if not headers:
+            return []
+        path = work_dir / ".vars.conf"
+        # Values hold no quotes, backslashes or line breaks (core/variables.py).
+        text = "".join(f'--add-header "{name}:{value}"\n' for name, value in headers.items())
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        return ["--config-locations", str(path.resolve())]
 
     async def fetch(self, ctx: FetchContext) -> Fetched:
         try:
@@ -99,7 +119,8 @@ class YtDlpSource(Source):
         except BlockedURL as e:
             raise PermanentError(str(e)) from None
         ctx.progress.start("Downloading")
-        result = await ctx.run(self.command(ctx), on_line=lambda line: self._on_line(ctx, line))
+        extra = await in_thread(self.header_config, ctx.work_dir, ctx.headers_for())
+        result = await ctx.run(self.command(ctx, extra), on_line=lambda line: self._on_line(ctx, line))
         if not result.ok:
             raise self._error(result.tail(3000), ctx)
         found = self._result(ctx.work_dir)
