@@ -1,5 +1,8 @@
 # Dashboard API
 
+The dashboard's own API (session cookie) comes first; the API for your own programs
+(keys) is further down: [Batch API for your programs](#batch-api-for-your-programs).
+
 Every answer is `{"ok": true, …}` or `{"ok": false, "error": "text for people"}`.
 Needed: the session cookie from `POST /login` (form fields `user`, `password`) and, for
 everything that changes something, the header `X-Requested-With: telebatch`.
@@ -25,7 +28,7 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/history` | `?outcome=&limit=` (≤ 1000) | `events` |
 | GET | `/api/logs` | `?since=` | `entries`, `last` |
 | GET | `/api/logs/download` | | the masked log file |
-| GET | `/api/system` | | sync, backup, users, `settings` (values in use), `shown` (as text), `changed` (keys changed live), `clock`, `database` |
+| GET | `/api/system` | | sync, backup, users, `settings` (values in use), `shown` (as text), `changed` (keys changed live), `clock`, `database`, `api` (`enabled`, `keys`, `open`) |
 | GET | `/api/settings` | | `settings`: the live settings, see below |
 | PATCH | `/api/settings` | `key` and `value`, or `key` and `reset: true` | `setting`, `changed` (how many are), `clock` |
 | POST | `/api/backup` | `force` (optional) | `link`, `size`; 400 with the reason while the library file is damaged or a restore is pending (`force: true` overrides only the latter) |
@@ -34,6 +37,11 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/vars` | | `entries` (the shared variables, never a value), `loaded` |
 | PUT | `/api/vars` | `name`, `value`, `hosts`, `header`, `note`, `new` | `name`, `entries` |
 | DELETE | `/api/vars/{name}` | | `entries` |
+| GET | `/api/keys` | | `keys` (name, hint, who it acts as, times; never the key), `users`, `enabled` |
+| POST | `/api/keys` | `name`, `user_id` (optional) | `key`, `entry`: the **only** answer that ever contains a key |
+| DELETE | `/api/keys/{id}` | | |
+| GET | `/api/apibatches` | `?limit=` (≤ 100) | `batches`: the newest batches from programs, every key |
+| POST | `/api/apibatches/{id}/cancel` | | `cancelled`, `batch` |
 
 Times in answers are Unix seconds (UTC). The dashboard formats them in the bot's
 `TIMEZONE`, which `/api/system` names in `clock`: `zone`, `label` (`IST`), `offset`
@@ -73,3 +81,201 @@ variable: 400 with a message for people when the value is refused, 404
 (credentials, chats, `ALLOW_PRIVATE_URLS`, `TRUST_PROXY`, settings only the bot
 shows), 503 when it could not be stored. Then nothing was changed. `reset: true`
 goes back to the environment's value.
+
+# Batch API for your programs
+
+Other programs (a script, a CI job, a scraper, another bot) can queue batches over
+HTTP, follow them and cancel them, without Telegram and without the dashboard's
+session. A batch sent this way is an ordinary batch: fair share with everybody else,
+a status card in the chat of the person the key acts for, the saved queue, resume
+after a restart. It needs the dashboard (`ADMIN_PASSWORD`), because keys are made
+there, and `API_ENABLED` (on by default).
+
+## Keys
+
+* *System → API access → New key*. Give it a name (the program that will use it) and
+  the person it **acts as**: an owner, a sudo user or someone you `/allow`ed. Its
+  batches are that person's: `/status`, `/cancel` and the card's Cancel button work on
+  them as usual.
+* The key (`tbk_…`, 256 random bits) is shown **once**. TeleBatch keeps only its
+  SHA-256: lost means delete it and make a new one. At most 20 keys.
+* Deleting a key stops it at once (the next request gets 401). Batches it already sent
+  keep running; cancel them first if you want them gone. Removing the person
+  (dashboard or `/deny`) cancels their batches, and the key answers 403.
+* Keys and the records of sent batches are copied to MongoDB but are **never in a
+  backup**: a backup made before a key was deleted must not bring it back. Without a
+  kept disk or MongoDB (Heroku without `MONGO_URI`) they are gone after a restart,
+  like the queue.
+* A key is a password. Keep it in the program's environment, not in its code, and
+  never in a web page: every visitor could read it.
+
+## Sending the key
+
+```
+Authorization: Bearer tbk_…        or        X-API-Key: tbk_…
+```
+
+Never in the address: `?key=`, `?api_key=`, `?token=` and friends are refused with
+400, because addresses end up in proxy logs and browser histories. No cookie and no
+`X-Requested-With` are needed. The two doors stay apart: `/api/v1` ignores the
+dashboard's session, and the dashboard's `/api/*` ignores keys.
+
+## Endpoints
+
+| Method | Path | Input | Answer |
+|---|---|---|---|
+| GET | `/api/v1/me` | | `key` (`id`, `name`, `hint`, times), `acts_as` (`owner`, `sudo`, `user`), `limits`, `open` (`batches`, `files`) |
+| POST | `/api/v1/batches` | JSON below; header `Idempotency-Key` (optional) | **202** `batch`, `problems`, `duplicates`, header `Location` |
+| GET | `/api/v1/batches` | `?state=open\|finished\|all&limit=&offset=` (limit ≤ 100) | `batches` (this key's, newest first), `total`, `offset`, `limit` |
+| GET | `/api/v1/batches/{id}` | | `batch` |
+| DELETE | `/api/v1/batches/{id}` | | `result: "cancelled"`, `cancelled` (files), `batch` |
+| GET | `/api/v1/batches/{id}/files` | `?offset=&limit=` (≤ 200) | `files` (title, kind, size, `parts` with their Telegram `link`), `total` |
+
+A key sees only the batches it sent; another key's batch is 404, as if it did not
+exist. `/files` lists the library batch the files went into, so a name you used
+before also shows what was stored under it earlier. Source links are never in an
+answer: they can carry tokens.
+
+### POST /api/v1/batches
+
+| Field | Default | |
+|---|---|---|
+| `name` | required | the batch name. The name of a batch in the library adds to it (a locked one: 409) |
+| `text` | one of the two | a whole batch file, read exactly as from Telegram or the dashboard: lines `Title: https://…` or JSON. At most `MAX_BATCH_FILE_MB` |
+| `format` | detected | `"txt"` or `"json"`, for `text` |
+| `links` | one of the two | a list of 1 to `MAX_BATCH_ITEMS` entries: `"https://…"`, `"Title: https://…"` or `{"url": …, "title": …}` |
+| `quality` | `"720"` | `360`, `480`, `720`, `1080`, `best`, `audio` (`"1080p"` and numbers work too). Fixed, so a program gets the same result whoever it acts for |
+| `force` | `false` | download again even if the library has the file |
+| `notify` | `true` | a status card in the person's Telegram chat |
+| `check` | `false` | only read and count: **200** `checked`, `total`, `problems`, `duplicates`; nothing is stored or started |
+
+Links that are no links become `problems` (at most 20, secrets masked), repeated ones
+count as `duplicates`. When nothing usable is left the answer is 422.
+
+**Idempotency-Key**: send any text up to 200 characters (a job id, a UUID). The same
+key with the same header within 24 hours gets the batch made the first time, with
+**200** and `"replayed": true`, instead of a second batch: safe to repeat after a
+network error. The body of the repeat is not compared. Only a digest of the header is
+stored.
+
+### A batch
+
+```json
+{"id": "3f9c2a7d1b6e4f08", "name": "Course notes", "library_batch_id": "9a1e0c…", "quality": "720",
+ "force": false, "key": "Nightly sync", "state": "running", "total": 2, "settled": 1, "percent": 50.0,
+ "counts": {"uploaded": 1, "existing": 0, "failed": 0, "cancelled": 0},
+ "created": "2026-12-13T10:15:00Z", "finished": null, "created_at": 1797156900.0, "finished_at": null,
+ "note": "", "active": {"downloading": 1, "ready": 0, "uploading": 0}, "eta_seconds": 40}
+```
+
+Times come twice: ISO-8601 in UTC (`created`, `finished`) and Unix seconds
+(`created_at`, `finished_at`), like every other TeleBatch answer. `active` and
+`eta_seconds` are there only while the batch runs. The counts are exact, also across
+restarts and crashes: each outcome is counted in the database transaction that
+records it.
+
+| State | Meaning |
+|---|---|
+| `queued` | accepted, nothing has started yet |
+| `running` | files are being checked, downloaded or uploaded |
+| `paused` | saved at a restart; continues by itself after the start (or with `/resume` when `AUTO_RESUME=false`). Also a batch with an outcome the database could not write down (a damaged or full disk): an upload is kept in the rescue journal, and both are counted at the next start |
+| `done` | every file has an outcome. **Can include failed files**: read `counts.failed` (the Failed page retries them, as a new batch) |
+| `cancelled` | cancelled by the program, on the dashboard, in Telegram, or because the person lost access |
+| `interrupted` | some files were lost at a restart (no MongoDB on a wiped disk); `note` says so |
+
+`DELETE` cancels what is still open; uploads Telegram already accepted stay. A
+`paused` batch can be cancelled once it runs again; a finished one answers 409.
+
+### Status codes
+
+Every answer is `{"ok": true, …}` or `{"ok": false, "error": "text for people"}`.
+
+| Code | When |
+|---|---|
+| 200, 202 | fine; 202: queued (header `Location` points at the batch) |
+| 400 | bad input, or the key in the address |
+| 401 | no key or a wrong one (header `WWW-Authenticate: Bearer`) |
+| 403 | the person the key acts for has no access any more |
+| 404 | no such batch (or another key's), unknown path, or `API_ENABLED=false` |
+| 409 | the batch in the library is locked, the batch is over already, or paused |
+| 413 | too large (`MAX_BATCH_FILE_MB`, 8 MB per request) |
+| 422 | no usable link |
+| 429 | too many requests, too many wrong keys, or too much open work: always with `Retry-After` |
+| 503 | the bot is starting (`Retry-After: 5`), restarting, or its library file is still loading (`Retry-After: 30`) |
+
+### Limits
+
+* `API_RATE_PER_MINUTE` requests per key (default 60); every answer carries
+  `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
+* 20 open batches per key, and at most `API_MAX_OPEN_FILES` files waiting for one
+  person (default 20,000): every waiting file takes memory.
+* Both are live settings (group *API* of `/control` and the *Settings* page): a change
+  applies to the next request, and `/api/v1/me` shows the values in use.
+* 20 wrong keys from one address in five minutes: that address waits five minutes.
+* Right after a start the API answers 503 until the batches saved at the last stop
+  run again (with `AUTO_RESUME=false`: until they have been looked at) and the batches
+  that ended while the bot was down are settled. So a program asking right after a
+  restart sees its batch as it really is, never `paused` for a moment. While the
+  library file is still loading (or the bot stops) the answer is 503 too.
+
+## Examples
+
+```bash
+KEY=tbk_…    # from the dashboard
+curl -sS -X POST https://bot.example.com/api/v1/batches \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Course notes", "links": ["https://example.com/notes.pdf", "Lecture 1: https://example.com/lecture-1.mp4"]}'
+# 202 {"ok": true, "batch": {"id": "3f9c2a7d1b6e4f08", "state": "queued", …}, "problems": [], "duplicates": 0}
+
+curl -sS -H "Authorization: Bearer $KEY" https://bot.example.com/api/v1/batches/3f9c2a7d1b6e4f08
+curl -sS -X DELETE -H "Authorization: Bearer $KEY" https://bot.example.com/api/v1/batches/3f9c2a7d1b6e4f08
+
+# a whole batch file, read like one sent to the bot
+jq -Rs '{name: "Course notes", text: .}' notes.txt | curl -sS -X POST https://bot.example.com/api/v1/batches \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d @-
+```
+
+Python, with [requests](https://pypi.org/project/requests/): send, then follow until
+the batch is over, waiting as long as `Retry-After` asks.
+
+```python
+import os
+import time
+
+import requests
+
+BASE = "https://bot.example.com"
+session = requests.Session()
+session.headers["Authorization"] = f"Bearer {os.environ['TELEBATCH_KEY']}"
+
+
+def call(method, path, **kwargs):
+    """One request; waits and asks again while the bot says 429 or 503."""
+    while True:
+        answer = session.request(method, BASE + path, timeout=30, **kwargs)
+        if answer.status_code not in (429, 503):
+            return answer
+        time.sleep(int(answer.headers.get("Retry-After", "5")))
+
+
+sent = call("POST", "/api/v1/batches", headers={"Idempotency-Key": "notes-2026-12-13"}, json={
+    "name": "Course notes",
+    "links": ["https://example.com/notes.pdf", {"title": "Lecture 1", "url": "https://example.com/lecture-1.mp4"}],
+})
+sent.raise_for_status()
+batch = sent.json()["batch"]
+while batch["state"] in ("queued", "running", "paused"):
+    time.sleep(10)
+    batch = call("GET", sent.headers["Location"]).json()["batch"]
+print(batch["state"], batch["counts"])  # "done" may still include failed files
+```
+
+## Browsers (CORS)
+
+Off by default: no `Access-Control-*` headers, so only programs on a server can call
+the API. `API_CORS_ORIGINS` lists exact origins (`https://tools.example.com`) whose
+pages may call `/api/v1`: their preflight is answered and their answers carry
+`Access-Control-Allow-Origin` with that origin. `*` is refused at start-up and
+credentials are never allowed. Think twice: a key inside a public web page is a key
+for every visitor of that page. It suits a page only you open, such as an internal
+tool behind a sign-in.

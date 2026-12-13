@@ -58,6 +58,20 @@ class ConfigTest(unittest.TestCase):
                     "ADMIN_PASSWORD"):
             self.assertIn(key, text)
 
+    def test_api_settings(self):
+        s = Settings.from_env({"API_CORS_ORIGINS": "https://Tools.example.com/, http://127.0.0.1:8080 "
+                                                   "https://tools.example.com"}, demo=True)
+        self.assertEqual(s.api_cors_origins, ("https://tools.example.com", "http://127.0.0.1:8080"))
+        self.assertEqual((s.api_enabled, s.api_rate_per_minute, s.api_max_open_files), (True, 60, 20000))
+        self.assertEqual(Settings.from_env({}, demo=True).api_cors_origins, (), "no CORS by default")
+        with self.assertRaises(ConfigError) as caught:
+            Settings.from_env({"API_CORS_ORIGINS": "* tools.example.com https://a.example.com/path https://*.example.com",
+                               "API_RATE_PER_MINUTE": "0", "API_ENABLED": "maybe", "API_MAX_OPEN_FILES": "-1"}, demo=True)
+        text = str(caught.exception)
+        for part in ("'*' is not allowed", "'tools.example.com'", "a.example.com/path", "API_RATE_PER_MINUTE",
+                     "API_ENABLED", "API_MAX_OPEN_FILES"):
+            self.assertIn(part, text)
+
     def test_demo_needs_nothing(self):
         s = Settings.from_env({}, demo=True)
         self.assertEqual((s.host, s.demo), ("127.0.0.1", True))
@@ -75,7 +89,8 @@ class MaskTest(unittest.TestCase):
                 ("mongodb+srv://user:pa55w0rd@host.net/x", "pa55w0rd"),
                 ("token 123456789:" + "Q" * 35 + " ok", "QQQQ"),
                 ('--add-header "Authorization: Bearer abc.def"', "abc.def"), ("Cookie: sid=12345; b=2", "12345"),
-                ("X-Auth-Token: zzz", "zzz"), ("--password 'p w' x", "p w"), ("https://u:p@h/x", "u:p")):
+                ("X-Auth-Token: zzz", "zzz"), ("--password 'p w' x", "p w"), ("https://u:p@h/x", "u:p"),
+                ("key tbk_" + "Ab-_9" * 9 + " in a line", "Ab-_9Ab"), ("X-API-Key: tbk_short", "tbk_short")):
             self.assertNotIn(gone, mask(text), text)
         self.assertEqual(mask("https://cdn/x.m3u8?token=keep"), "https://cdn/x.m3u8?token=keep")
         self.assertNotIn("s3cr3t-value", Masker(["s3cr3t-value"])("a s3cr3t-value b"))

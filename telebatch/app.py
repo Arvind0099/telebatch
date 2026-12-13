@@ -17,10 +17,12 @@ from pathlib import Path
 from telebatch import __version__
 from telebatch.bot.access import Access
 from telebatch.config import SLOT_KEYS, Settings, live_specs
+from telebatch.core.apibatches import ApiBatches
 from telebatch.core.live import KV_PREFIX, LiveSettings, Runtime
 from telebatch.core.models import Run
 from telebatch.core.scheduler import Scheduler
 from telebatch.core.variables import Variables
+from telebatch.db.apitables import ApiTables
 from telebatch.db.integrity import RepairFailed, RepairSkipped, has_library
 from telebatch.db.sqlite import Database
 from telebatch.db.store import Store, StoreError, restore_library
@@ -35,6 +37,7 @@ from telebatch.utils.cache import TTLCache
 from telebatch.utils.net import make_session
 from telebatch.utils.system import snapshot
 from telebatch.utils.text import clip
+from telebatch.web.apikeys import ApiKeys
 
 LOG = logging.getLogger("telebatch")
 
@@ -66,6 +69,12 @@ class App:
         self.live.on_change(SLOT_KEYS, lambda _: self.scheduler and self.scheduler.wake())
         self.live.on_change("log_level", lambda level: logging.getLogger().setLevel(level))
         self.live.on_change("timezone", clock.set_zone)
+        self.api_tables = ApiTables(self.store)
+        self.apikeys = ApiKeys(settings, self.api_tables, self.access)
+        self.apibatches: ApiBatches | None = None
+        # Set once the saved queue was resumed (or that was skipped): the
+        # batch API waits for it, see _open_api.
+        self.resumed = asyncio.Event()
         self.sources = Registry.discover(settings.plugins_dir)
         self.variables = Variables(self.store)
         self.variables.declare(self.sources.declared())
@@ -131,6 +140,8 @@ class App:
         self.scheduler = Scheduler(self.settings, self.store, self.sources, self.storage, self._http, self.cookies_for,
                                    variables=self.variables)
         await self.scheduler.start()
+        self.apibatches = ApiBatches(self)
+        self.scheduler.on_finished.append(self.apibatches.finished)
         if self.client:
             from telebatch.bot import client
             from telebatch.bot.reporter import Reporter
@@ -144,12 +155,26 @@ class App:
         self._jobs.append(asyncio.create_task(self._daily(), name="daily"))
         if self.settings.auto_resume:
             self._jobs.append(asyncio.create_task(self._auto_resume(), name="resume"))
+        else:
+            self._jobs.append(asyncio.create_task(self._open_api(), name="api"))
 
     async def _auto_resume(self) -> None:
         try:
             await self.resume()
         except Exception:
             LOG.exception("Resuming failed; /resume tries again")
+        await self._open_api()
+
+    async def _open_api(self) -> None:
+        """The batch API answers 503 until now: after the resume step and
+        after the API batches that ended while the bot was down are settled.
+        A program asking right after a restart then sees its batch running
+        again, never "paused" for a moment or wrongly "interrupted"."""
+        try:
+            await self.apibatches.reconcile()
+        except Exception:
+            LOG.exception("Checking the API batches after the start failed")
+        self.resumed.set()
 
     async def resume(self) -> int:
         """Continue what earlier processes left. Works while batches of this

@@ -87,7 +87,8 @@ class WebTest(CoreTest):
         for page in ("/", "/queue", "/library", "/system"):
             await self.call("GET", page, status=302)
         routes = [(r.method, re.sub(r"{\w+}", "x", r.resource.canonical)) for r in self.app.web._runner.app.router.routes()
-                  if r.resource and r.resource.canonical.startswith("/api/") and r.method != "HEAD"]
+                  if r.resource and r.resource.canonical.startswith("/api/") and r.method != "HEAD"
+                  and not r.resource.canonical.startswith("/api/v1/")]  # keys, not the cookie: test_api_v1.py
         self.assertGreater(len(routes), 18)
         for method, path in routes:
             self.assertFalse((await self.call(method, path, status=401))["ok"], path)

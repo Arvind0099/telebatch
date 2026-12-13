@@ -15,6 +15,7 @@ telebatch/
     batchfile.py   parsing, pure functions
     variables.py   {{NAME}} in links, headers for listed domains, values never shown
     errors.py      permanent or transient? what does the user read?
+    apibatches.py  batches sent by programs (/api/v1): caps, state, the finished callback
   sources/         link → file on disk (plugins)
   storage/         file → Telegram channel (or a folder in demo mode)
   db/
@@ -23,8 +24,9 @@ telebatch/
     store.py       everything the bot may ask of the database
     sync.py        SQLite ⇄ MongoDB
     remote.py      MongoDB, and a fake one for tests
+    apitables.py   the API's two tables: keys (hashed) and sent batches
   bot/             commands, buttons, the live card, /control
-  web/             dashboard: server, API, static files
+  web/             dashboard: server, API, static files; apiv1.py + apikeys.py: the key-only API
   utils/           processes, network guard, caches, masking, text, clock (TIMEZONE)
 ```
 
@@ -95,6 +97,12 @@ them before `sync.ready`.
 | A link's `{{NAME}}` is filled in only in `Scheduler._fetch`, into `FetchContext.url`; `job.url` keeps it | nothing stored or shown holds a value, and a new token doesn't change a file's identity |
 | A variable goes only to the domains listed with it, with the host read strictly before filling; headers are checked again at every redirect | batch files come from other people: a line pointing at their server must not receive your token |
 | Text that is logged or shown passes the one masker, `utils.masking.mask` (deployment secrets, then the variables' values, then the rules) | a value known only at runtime has to be hidden in logs, commands and failures too |
+| `/api/v1` is its own door: a key in a header, never the session cookie; the dashboard's `/api/*` never accepts a key | a site the admin visits can't ride the cookie into the program API, and a leaked key can't drive the dashboard |
+| An API key is stored as its SHA-256 and shown in exactly one answer, after its row is written | a leaked database or log holds nothing usable, and a key that was shown works |
+| API batch counts are updated in `store._event`, inside each outcome's transaction | a resumed Run only knows what was left; the row's counters are exact through crashes |
+| An API batch's Run is found by its tag (`run_for_tag`), never by run id; `resume` groups by tag, `retry` clears it | run ids change on every resume; a retried file must not count twice |
+| `/api/v1` answers 503 until `App.resumed` is set (after the resume step and `ApiBatches.reconcile()`) | a program polling right after a restart sees its batch running again, never "paused" or wrongly "interrupted" |
+| An upload kept in the rescue journal is counted for its API batch when the journal is replayed (`store._count_api`, the same helper `_event` uses); until then the batch stays open | the counters stay exact: the upload is in Telegram, its record arrives at the next start |
 
 ## Stopping
 
@@ -125,3 +133,7 @@ never blamed.
   headers on to every host it contacts during that download: list only trusted sites.
 * Dashboard: signed, stateless sessions; a custom header against cross-site requests;
   a strict content security policy; every value is escaped.
+* API keys: 256 random bits, stored as SHA-256 and compared with every stored digest in
+  constant time; refused in the address; wrong keys braked per address like sign-ins;
+  never in logs, messages or backups. No CORS unless `API_CORS_ORIGINS` lists exact
+  origins, and never with credentials.

@@ -19,6 +19,8 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s\"']+@", re.I), r"\1" + HIDDEN + "@"),
     # Telegram bot token
     (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"), HIDDEN),
+    # TeleBatch API key (web/apikeys.py)
+    (re.compile(r"\btbk_[A-Za-z0-9_-]{20,}"), HIDDEN),
     # credential-bearing headers
     (re.compile(r"(?i)\b((?:proxy-)?authorization|cookie|set-cookie|x-[a-z-]*(?:token|key|auth)[a-z-]*)"
                 r"(\s*[:=]\s*)[^\"'\n]+"), r"\1\2" + HIDDEN),

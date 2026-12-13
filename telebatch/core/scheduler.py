@@ -142,18 +142,20 @@ class Scheduler:
         return task
 
     # ── adding work ─────────────────────────────────────────────────
-    def make_job(self, user_id: int, batch_id: str, batch_name: str, item: Item, quality: str, force: bool) -> Job:
+    def make_job(self, user_id: int, batch_id: str, batch_name: str, item: Item, quality: str, force: bool,
+                 tag: str = "") -> Job:
         source = self.sources.best(item.url)
         return Job(user_id=user_id, batch_id=batch_id, batch_name=batch_name, position=item.position,
-                   title=item.title, url=item.url, quality=quality, force=force,
+                   title=item.title, url=item.url, quality=quality, force=force, tag=tag,
                    file_id=source.file_id(item.url) if source else item.url,
                    lane=source.lane(item.url) if source else Lane.HEAVY)
 
     async def submit(self, user_id: int, name: str, items: list[Item], quality: str = "720",
-                     force: bool = False) -> Run:
+                     force: bool = False, tag: str = "") -> Run:
+        """`tag` marks every job (and the run) as part of one API batch."""
         batch_id = await self.store.batch_for(name)
-        jobs = [self.make_job(user_id, batch_id, name, item, quality, force) for item in items]
-        return await self._publish(user_id, batch_id, name, jobs, save=True)
+        jobs = [self.make_job(user_id, batch_id, name, item, quality, force, tag) for item in items]
+        return await self._publish(user_id, batch_id, name, jobs, save=True, tag=tag)
 
     async def resume(self) -> list[Run]:
         """Continue what the last run left. Jobs that killed the process
@@ -168,12 +170,13 @@ class Scheduler:
         for job in hopeless:
             job.reason, job.stage = f"interrupted by {job.crashes} crashes in a row", "resume"
             await self.store.job_failed(job)
-        grouped: dict[tuple[int, str], list[Job]] = {}
+        # By tag as well: two API batches into one library batch stay two runs.
+        grouped: dict[tuple[int, str, str], list[Job]] = {}
         for job in jobs:
-            grouped.setdefault((job.user_id, job.batch_id), []).append(job)
+            grouped.setdefault((job.user_id, job.batch_id, job.tag), []).append(job)
         runs = []
-        for (user_id, batch_id), group in grouped.items():
-            runs.append(await self._publish(user_id, batch_id, group[0].batch_name, group, save=False))
+        for (user_id, batch_id, tag), group in grouped.items():
+            runs.append(await self._publish(user_id, batch_id, group[0].batch_name, group, save=False, tag=tag))
         if jobs or hopeless:
             LOG.info("Resumed %d job(s), gave up on %d", len(jobs), len(hopeless))
         return runs
@@ -188,6 +191,7 @@ class Scheduler:
                                   batch_name=row["batch_name"], payload=json.loads(row["payload"]))
             except (ValueError, KeyError):
                 continue
+            job.tag = ""  # a retry is a new batch: it must not count toward the old API batch again
             grouped.setdefault((job.user_id, job.batch_id, job.batch_name), []).append(job)
         runs = [await self._publish(uid, bid, name, jobs, save=True)
                 for (uid, bid, name), jobs in grouped.items()]
@@ -195,10 +199,11 @@ class Scheduler:
         await self.store.resolve_failures([row["id"] for row in rows])
         return runs
 
-    async def _publish(self, user_id: int, batch_id: str, name: str, jobs: list[Job], save: bool) -> Run:
+    async def _publish(self, user_id: int, batch_id: str, name: str, jobs: list[Job], save: bool,
+                       tag: str = "") -> Run:
         if self._stopping:
             raise JobError("the bot is restarting; try again in a minute")
-        run = Run(user_id=user_id, batch_id=batch_id, name=name)
+        run = Run(user_id=user_id, batch_id=batch_id, name=name, tag=tag)
         if save:
             await self.store.queue_add(jobs)  # first on disk, then in memory
         for job in jobs:
@@ -556,6 +561,15 @@ class Scheduler:
 
     def runs_of(self, user_id: int) -> list[Run]:
         return [run for run in self.runs.values() if run.user_id == user_id]
+
+    def run_for_tag(self, tag: str) -> Run | None:
+        """The running batch of an API batch. Never look one up by run id
+        from outside: that changes on every resume, the tag doesn't."""
+        if tag:
+            for run in self.runs.values():
+                if run.tag == tag:
+                    return run
+        return None
 
 
 def _remove_dir(path: Path) -> None:

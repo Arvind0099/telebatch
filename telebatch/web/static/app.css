@@ -184,6 +184,11 @@ dialog h3{font-size:18px;letter-spacing:-.02em;margin-bottom:6px}dialog p{margin
 #toasts{position:fixed;inset:auto 18px 18px auto;z-index:200;display:grid;gap:8px;max-width:min(380px,calc(100vw - 36px));margin:0;padding:0;border:0;background:none;color:inherit;overflow:visible;pointer-events:none}
 .toast{padding:12px 15px;border-radius:14px;background:var(--tile2);border:1px solid var(--line2);box-shadow:var(--shadow);animation:pop .25s both;font-size:14px}.toast.bad{border-color:color-mix(in srgb,var(--bad) 60%,transparent)}.toast.ok{border-color:color-mix(in srgb,var(--ok) 55%,transparent)}
 
+/* API keys (system page) */
+dialog.wide{width:min(680px,94vw)}dialog.wide .code{max-height:200px;font-size:12px}
+.howto summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px}.howto summary::-webkit-details-marker{display:none}
+.howto summary::after{content:"▾";color:var(--muted);transition:transform .25s}.howto[open] summary::after{transform:rotate(180deg)}
+
 /* sign-in */
 .login{width:min(400px,100%);padding:30px;display:grid;gap:10px}.login .mark{width:44px;height:44px;border-radius:14px}.login h1{font-size:26px;letter-spacing:-.03em;margin-top:8px}.login .btn{height:44px;margin-top:10px}.err{padding:10px 13px;border-radius:12px;font-size:14px;color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);border:1px solid color-mix(in srgb,var(--bad) 40%,transparent)}
 

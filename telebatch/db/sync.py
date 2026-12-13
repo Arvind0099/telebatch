@@ -20,7 +20,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from telebatch.db.remote import Remote
-from telebatch.db.schema import LIBRARY, SYNCED
+from telebatch.db.schema import LIBRARY, PRIVATE, SYNCED
 from telebatch.db.sqlite import Database
 
 LOG = logging.getLogger("telebatch.sync")
@@ -47,6 +47,7 @@ def merge_sql(table: str) -> str:
 
 _DEFAULTS = {"deleted": 0, "locked": 0, "resolved": 0, "size": 0, "position": 0, "crashes": 0,
              "user_id": 0, "parts": "[]", "payload": "{}", "state": "queued"}
+_DEFAULTS.update(forced=0, total=0, uploaded=0, existing=0, failed=0, cancelled=0)  # api_batches
 
 
 def row_values(table: str, row: dict) -> tuple:
@@ -176,7 +177,7 @@ class SyncEngine:
     async def pull_all(self) -> dict[str, int]:
         counts = {}
         started = time.time()
-        for table in (*LIBRARY, "queue"):
+        for table in (*LIBRARY, "queue", *PRIVATE):
             mark = f"pulled:{table}"
             since = float(await self.db.value("SELECT value FROM meta WHERE key = ?", (mark,), 0) or 0)
             since = 0.0 if table == "queue" else max(0.0, since - OVERLAP_SECONDS)

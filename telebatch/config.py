@@ -7,8 +7,9 @@ every other problem so you fix them in one go.
 
 Two kinds of setting:
 * env-only: credentials, owner ids, chats, paths, MongoDB, the dashboard's
-  address and password, and the security switches ALLOW_PRIVATE_URLS and
-  TRUST_PROXY (a stolen dashboard session must not weaken them). Read once;
+  address and password, and the security switches ALLOW_PRIVATE_URLS,
+  TRUST_PROXY, API_ENABLED and API_CORS_ORIGINS (a stolen dashboard session
+  must not weaken them). Read once;
   they never change while running. Nothing used before the database opens
   can be live (DB_CHECK_ON_START: the check runs before it opens).
 * live (`TUNABLES` below): limits, timeouts, slots... The environment gives
@@ -19,6 +20,7 @@ Two kinds of setting:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -169,6 +171,13 @@ class Settings:
     # Downloads
     fragment_connections: int = 8  # yt-dlp --concurrent-fragments
 
+    # Batch API for other programs (/api/v1, keys made on the dashboard).
+    # The switch and the origins are env-only (security); the limits are live.
+    api_enabled: bool = True
+    api_rate_per_minute: int = 60
+    api_max_open_files: int = 20_000
+    api_cors_origins: tuple[str, ...] = ()
+
     log_level: str = "INFO"
     timezone: str = "UTC"  # for what people read; stored times are always UTC
     demo: bool = False
@@ -239,6 +248,10 @@ class Settings:
             secret_key=r.text("SECRET_KEY"),
             public_url=r.text("PUBLIC_URL").rstrip("/"),
             trust_proxy=r.flag("TRUST_PROXY", d.trust_proxy),
+            api_enabled=r.flag("API_ENABLED", d.api_enabled),
+            api_rate_per_minute=r.live("api_rate_per_minute"),
+            api_max_open_files=r.live("api_max_open_files"),
+            api_cors_origins=_origins(r),
             log_level=r.live("log_level"),
             timezone=_zone(r),
             demo=demo,
@@ -307,6 +320,14 @@ TUNABLES: tuple[Setting, ...] = (
     Setting("timezone", "Time zone", "Maintenance", "text", None, hi=64, short="Time zone", env="TIMEZONE",
             check=lambda name: clock.resolve(name)[0],
             help="For times in logs, messages and the dashboard: a name like Asia/Kolkata or Europe/Berlin."),
+    # API (batches from programs, /api/v1). API_ENABLED and API_CORS_ORIGINS stay env-only.
+    Setting("api_rate_per_minute", "API requests per minute", "API", "int", None, lo=1, hi=6000, step=10,
+            short="API rate", env="API_RATE_PER_MINUTE",
+            help="Requests one API key may make in a minute. Applies to the next request."),
+    Setting("api_max_open_files", "API files waiting per person", "API", "int", None, lo=0, hi=1_000_000,
+            step=1000, unit="files", zero="no limit", short="API waiting", env="API_MAX_OPEN_FILES",
+            help="A new API batch is refused (429) while this many files wait for the person its key "
+                 "acts for: every waiting file takes memory. 0 means no limit."),
 )
 _TUNABLE = {t.key: t for t in TUNABLES}
 # The four that size the scheduler: a change wakes its dispatcher.
@@ -321,6 +342,24 @@ def live_specs(env: Settings) -> list[Setting]:
     unit they are shown in: job_timeout in minutes)."""
     return [replace(t, default=getattr(env, t.key) // t.scale if t.kind == "int" else getattr(env, t.key))
             for t in TUNABLES]
+
+
+def _origins(r: _Reader) -> tuple[str, ...]:
+    """API_CORS_ORIGINS: exact web origins (https://app.example.com[:port])
+    whose pages may call /api/v1. Never "*": a key in a page any site can
+    script would be a key for everybody."""
+    out = []
+    for raw in r.text("API_CORS_ORIGINS").replace(",", " ").split():
+        origin = raw.lower().rstrip("/")
+        if origin == "*" or "*" in origin:
+            r.problems.append("API_CORS_ORIGINS: '*' is not allowed; list the exact origins")
+            continue
+        match = re.fullmatch(r"(https?)://([a-z0-9.-]+|\[[0-9a-f:.]+\])(:\d{1,5})?", origin)
+        if not match:
+            r.problems.append(f"API_CORS_ORIGINS: {raw!r} is not an origin like https://app.example.com")
+            continue
+        out.append(origin)
+    return tuple(dict.fromkeys(out))
 
 
 def _zone(r: _Reader) -> str:

@@ -14,7 +14,7 @@ from telebatch.core.errors import JobError
 from telebatch.db.sqlite import NotReady
 from telebatch.db.store import StoreError
 from telebatch.utils import clock
-from telebatch.web import api
+from telebatch.web import api, apiv1
 from telebatch.web.security import COOKIE, HEADERS, TTL, Sessions, client_address, is_https, same
 
 LOG = logging.getLogger("telebatch.web")
@@ -55,6 +55,7 @@ class WebServer:
             for page in PAGES:
                 r.add_get(f"/{page}", self.shell)
             r.add_static("/static/", HERE / "static", append_version=False)
+            apiv1.register(r)  # /api/v1/…: programs with a key (API_ENABLED is checked per request)
             api.register(r)
         return server
 
@@ -107,6 +108,8 @@ class WebServer:
         return response
 
     async def _checked(self, request: web.Request, handler):
+        if apiv1.is_v1(request.path):  # programs: a key, never the cookie (web/apiv1.py)
+            return await apiv1.guard(request, handler, self.app)
         if not request.path.startswith(OPEN):
             if not self.sessions.valid(request.cookies.get(COOKIE)):
                 if request.path.startswith("/api/"):

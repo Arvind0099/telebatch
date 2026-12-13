@@ -23,7 +23,8 @@ and start with `docker compose --profile mongo up -d --build`.
 
 The disk is wiped at every restart (at least once a day), so use `MONGO_URI`
 (a free MongoDB Atlas cluster is enough). Without it the library comes back from
-the Telegram backup, but an unfinished queue is lost.
+the Telegram backup, but an unfinished queue is lost, and so are the API keys of
+your programs (a backup never carries them).
 
 ```bash
 heroku create --stack container

@@ -30,7 +30,7 @@ from telebatch.db.integrity import (
     salvage,
     stamp,
 )
-from telebatch.db.schema import LIBRARY, SYNCED, has_fts
+from telebatch.db.schema import LIBRARY, PRIVATE, SYNCED, has_fts
 from telebatch.db.sqlite import Database
 from telebatch.db.sync import SyncEngine, chunks, merge_sql, row_values
 from telebatch.utils.aio import in_thread
@@ -43,6 +43,7 @@ IN_CHUNK = 400          # SQLite limits the number of "?" per statement
 RESCUED = ("files", "batch_items")  # what a rescue journal line may write (and delete a queue row)
 KEEP_EVENTS = 5000
 KEEP_FAILURES = 3000
+KEEP_API_BATCHES = 500  # finished API submissions; open ones are always kept
 MAX_BACKUP_BYTES = 4 * 1024**3
 
 
@@ -87,9 +88,26 @@ def _link(c: sqlite3.Connection, job: Job, now: float) -> None:
         (_item_id(job.batch_id, job.file_id), job.batch_id, job.file_id, job.position, job.title, now))
 
 
+# Fixed names: the column of an outcome is never taken from data.
+_API_COUNTERS = {Outcome.UPLOADED: "uploaded", Outcome.EXISTING: "existing",
+                 Outcome.FAILED: "failed", Outcome.CANCELLED: "cancelled"}
+_OUTCOMES = frozenset(o.value for o in Outcome)
+
+
 def _event(c: sqlite3.Connection, job: Job, outcome: Outcome, reason: str, now: float) -> None:
     c.execute("INSERT INTO events (ts, user_id, batch_name, title, outcome, reason) VALUES (?, ?, ?, ?, ?, ?)",
               (now, job.user_id, job.batch_name, job.title, outcome.value, reason))
+    _count_api(c, job.tag, outcome, now)
+
+
+def _count_api(c: sqlite3.Connection, tag: str, outcome: Outcome, now: float) -> None:
+    """One outcome of a file of an API batch (`tag`), counted in the same
+    transaction that records it, so crashes can't skew the numbers. Every
+    way of recording an outcome goes through here: `_event`, and the replay
+    of the rescue journal."""
+    column = _API_COUNTERS.get(outcome)
+    if tag and column:
+        c.execute(f"UPDATE api_batches SET {column} = {column} + 1, updated_at = ? WHERE id = ?", (now, tag))
 
 
 def _upload_changes(job: Job, parts: list[Part], kind: str, source: str, now: float) -> list[list]:
@@ -123,6 +141,9 @@ class Store:
         # rows of earlier processes (never a batch sent while it boots).
         self.boot_id = uuid.uuid4().hex[:12]
         self.rescued = 0                                  # uploads kept in the rescue journal
+        # API batches (tags) with an upload in the journal: counted when it is
+        # replayed at the next start, so they stay open until then.
+        self.rescued_tags: set[str] = set()
         self.on_rescue: list[Callable[[str], Any]] = []   # called with the reason, on the event loop
         sync.on_merged.append(self._forget_kv)  # pulled kv rows must not hide behind the cache
 
@@ -583,12 +604,16 @@ class Store:
         changes = _upload_changes(job, parts, kind, source, now)
         event = {"ts": now, "user_id": job.user_id, "batch_name": job.batch_name, "title": job.title,
                  "outcome": Outcome.UPLOADED.value, "reason": ""}
+        if job.tag:
+            event["tag"] = job.tag  # its API batch counts it at the replay
         line = json.dumps({"v": 1, "ts": now, "changes": changes, "event": event}, ensure_ascii=False,
                           separators=(",", ":"))
         kept: list[str] = []
         try:
             await in_thread(_append_line, self.rescue_path, line)
             kept.append("the rescue journal")
+            if job.tag:
+                self.rescued_tags.add(job.tag)
         except OSError as e:
             LOG.error("The rescue journal could not be written: %s", e)
         if self.sync.remote is not None:
@@ -654,11 +679,14 @@ class Store:
                                       "AND url = ?", (time.time(), str(row["url"])))
                 event = entry.get("event")
                 if isinstance(event, dict):
+                    outcome = str(event.get("outcome") or Outcome.UPLOADED.value)
                     c.execute("INSERT INTO events (ts, user_id, batch_name, title, outcome, reason) "
                               "VALUES (?, ?, ?, ?, ?, ?)",
                               (float(event.get("ts") or entry.get("ts") or time.time()), int(event.get("user_id") or 0),
                                str(event.get("batch_name") or ""), str(event.get("title") or ""),
-                               str(event.get("outcome") or Outcome.UPLOADED.value), str(event.get("reason") or "")))
+                               outcome, str(event.get("reason") or "")))
+                    if outcome in _OUTCOMES:  # its API batch, if it has one, counts it now
+                        _count_api(c, str(event.get("tag") or ""), Outcome(outcome), time.time())
         try:
             await self._write(work)
         except Exception:
@@ -673,10 +701,11 @@ class Store:
 
     # ── backup, restore, housekeeping ───────────────────────────────
     async def make_backup(self, target: Path) -> Path:
-        """A gzipped copy of the library. The queue, unsent sync notes and
-        anything stored under "secret:" stay out of it. It is checked before
-        it is packed: the pinned backup is what every fresh disk restores,
-        so a damaged one must never get there."""
+        """A gzipped copy of the library. The queue, unsent sync notes,
+        anything stored under "secret:" and the PRIVATE tables (API keys)
+        stay out of it. It is checked before it is packed: the pinned backup
+        is what every fresh disk restores, so a damaged one must never get
+        there."""
         raw = target.with_suffix(".tmp")
 
         def trim_check_pack() -> None:
@@ -691,6 +720,8 @@ class Store:
                 conn.execute("DELETE FROM queue")
                 conn.execute("DELETE FROM outbox")
                 conn.execute("DELETE FROM kv WHERE id LIKE 'secret:%'")
+                for table in PRIVATE:
+                    conn.execute(f"DELETE FROM {table}")
                 conn.execute("VACUUM")
             finally:
                 conn.close()
@@ -783,6 +814,8 @@ class Store:
             c.execute("DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events) - ?", (KEEP_EVENTS,))
             c.execute("DELETE FROM failures WHERE id IN (SELECT id FROM failures ORDER BY ts DESC LIMIT -1 OFFSET ?)",
                       (KEEP_FAILURES,))
+            c.execute("DELETE FROM api_batches WHERE id IN (SELECT id FROM api_batches WHERE state != 'open' "
+                      "ORDER BY created_at DESC LIMIT -1 OFFSET ?)", (KEEP_API_BATCHES,))
         await self._write(work)
         await self.db.outside(lambda c: (c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall(),
                                          c.execute("PRAGMA optimize").fetchall()) and None)

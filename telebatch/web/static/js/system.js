@@ -1,4 +1,5 @@
 import {$, api, ask, esc, icon, latest, setNumber, size, span, stat, toast, when} from './core.js';
+import {mountApiTile} from './apikeys.js';
 import {mountVars} from './vars.js';
 
 const NAMES = {heavy_slots: 'Video slots', light_slots: 'Document slots', upload_slots: 'Upload slots', ready_limit: 'Waiting uploads, at most', attempts: 'Attempts per file', split_mb: 'Split above', backup_hours: 'Backup every', auto_resume: 'Resume after a restart'};
@@ -12,7 +13,8 @@ export function mount(page) {
   </section>
   <div class="two"><section class="tile"><div class="top"><span class="label">Who has access</span><span class="gl">${icon('users')}</span></div><div id="users"></div><div class="row spaced"><button class="btn sm" id="addUser">${icon('plus')} Add user</button></div></section>
   <section class="tile"><div class="top"><span class="label">Settings · live</span><a class="btn sm" href="/settings">Change</a></div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>
-  <section class="tile spaced" id="varsTile" aria-label="Variables"></section>`;
+  <section class="tile spaced" id="varsTile" aria-label="Variables"></section>
+  <section class="tile spaced" id="api" aria-label="API access"></section>`;
   const el = id => $('#' + id, page);
   let pending = false;  // a restore did not work: a backup needs a "yes"
   const load = latest(async signal => {
@@ -60,6 +62,7 @@ export function mount(page) {
   };
   load();
   mountVars($('#varsTile', page));
-  const timer = setInterval(() => { if (!document.hidden) load(); }, 15000);
-  return () => { clearInterval(timer); page.onclick = null; };
+  const apiTile = mountApiTile(el('api'));
+  const timer = setInterval(() => { if (!document.hidden) { load(); apiTile.load(); } }, 15000);
+  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); };
 }

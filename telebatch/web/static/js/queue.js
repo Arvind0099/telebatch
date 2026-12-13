@@ -78,7 +78,7 @@ export function mount(page) {
     $('.what', el).textContent = r.name;
     $('.who', el).textContent = [r.user || `user ${r.user_id}`, 'started ' + when(r.started)].join(' · ');
     const working = r.jobs.filter(j => j.state === 'downloading' || j.state === 'uploading').length;
-    $('.chips', el).innerHTML = `<span class="chip a1">${working} active</span><span class="chip">${r.waiting} waiting</span>` + (n('failed') ? `<span class="chip bad">${n('failed')} failed</span>` : '');
+    $('.chips', el).innerHTML = (r.via === 'api' ? '<span class="chip a2" title="Sent by a program through the API">API</span>' : '') + `<span class="chip a1">${working} active</span><span class="chip">${r.waiting} waiting</span>` + (n('failed') ? `<span class="chip bad">${n('failed')} failed</span>` : '');
     $('.up', el).style.width = n('uploaded') / total * 100 + '%';
     $('.ex', el).style.width = n('existing') / total * 100 + '%';
     $('.fl', el).style.width = (n('failed') + n('cancelled')) / total * 100 + '%';

@@ -27,7 +27,7 @@ page. The environment variable is then only the **default**:
 
 Everything else is **env-only**: Telegram credentials, owner and sudo ids, the
 chats, folders, MongoDB, the dashboard's address, password and secret,
-`TRUST_PROXY` and `ALLOW_PRIVATE_URLS`. They are read once at start; changing
+`TRUST_PROXY`, `ALLOW_PRIVATE_URLS`, `API_ENABLED` and `API_CORS_ORIGINS`. They are read once at start; changing
 them at runtime would mean a new Telegram session, a new database or a new
 security boundary, and none of them is ever shown on the dashboard.
 `DB_CHECK_ON_START` is env-only too: it is used before the database (where live
@@ -110,6 +110,20 @@ and `/control` accept.
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | |
 | `PUBLIC_URL` | – | shown as a button in `/start` |
 | `TRUST_PROXY` | false | `true` behind a proxy **you** control: the visitor's address and HTTPS are then taken from its headers |
+
+## API for your programs
+
+Other programs send batches to `/api/v1` with a key made on the dashboard
+(*System → API access*). Everything about it: [API.md](API.md#batch-api-for-your-programs).
+The two limits are **live** (group *API*); the switch and the origins are env-only,
+like the other security switches.
+
+| Name | Default | Meaning |
+|---|---|---|
+| `API_ENABLED` | true | env-only · `false` turns `/api/v1` off (404). It needs the dashboard too: keys are made there |
+| `API_RATE_PER_MINUTE` | 60 | **live** · requests per key and minute (1–6000); applies to the next request |
+| `API_MAX_OPEN_FILES` | 20000 | **live** · files that may wait for one person before a new API batch is refused with 429; every waiting file takes memory. 0 = no limit (0–1000000) |
+| `API_CORS_ORIGINS` | – | env-only · exact web origins (`https://tools.example.com`, separated by spaces or commas) whose pages may call the API. Off by default; `*` is refused. A key in a public page leaks to its visitors |
 
 ## Other
 

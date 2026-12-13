@@ -97,6 +97,7 @@ class Job:
     force: bool = False
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     crashes: int = 0
+    tag: str = ""  # the API batch this file belongs to (core/apibatches.py), if any
 
     state: State = State.QUEUED
     outcome: Outcome | None = None
@@ -109,9 +110,12 @@ class Job:
 
     def payload(self) -> dict:
         """What is needed to queue this job again (after a restart, retry)."""
-        return {"position": self.position, "title": self.title, "url": self.url,
-                "file_id": self.file_id, "quality": self.quality, "lane": self.lane.value,
-                "force": self.force}
+        payload = {"position": self.position, "title": self.title, "url": self.url,
+                   "file_id": self.file_id, "quality": self.quality, "lane": self.lane.value,
+                   "force": self.force}
+        if self.tag:  # only when set: rows without one stay as they were
+            payload["tag"] = self.tag
+        return payload
 
     @classmethod
     def restore(cls, *, user_id: int, batch_id: str, batch_name: str, payload: dict,
@@ -120,7 +124,7 @@ class Job:
                   position=int(payload.get("position") or 0), title=payload.get("title") or "file",
                   url=payload["url"], file_id=payload["file_id"],
                   quality=payload.get("quality") or "720", lane=Lane(payload.get("lane") or "heavy"),
-                  force=bool(payload.get("force")), crashes=crashes)
+                  force=bool(payload.get("force")), crashes=crashes, tag=str(payload.get("tag") or ""))
         if id:
             job.id = id
         return job
@@ -139,6 +143,7 @@ class Run:
     jobs: dict[str, Job] = field(default_factory=dict)  # open jobs only
     counts: Counter = field(default_factory=Counter)
     recording: int = 0  # jobs that ended but are still being written down
+    tag: str = ""       # the API batch it carries; the run id changes on resume, the tag doesn't
 
     @property
     def open(self) -> int:

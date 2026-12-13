@@ -38,6 +38,8 @@ waits (`Database.OPEN_WAIT`, 25 s) and then raises `NotReady`: the dashboard ans
 | `queue` | unfinished work; `owner` is the process that runs it | yes |
 | `failures` | what failed and why, newest 3,000 | yes |
 | `kv` | live settings (`setting:<key>`), users, thumbnails, cookies and variables (`secret:…`, never in a backup) | yes |
+| `api_keys` | keys of the batch API: name, who it acts as, the key's SHA-256 (never the key) | yes, never in a backup |
+| `api_batches` | batches sent through the API, their counts and state; open ones plus the newest 500 finished | yes, never in a backup |
 | `events` | how every file ended, newest 5,000 | – |
 | `items_fts` | full-text index of titles (if SQLite has FTS5) | – |
 | `outbox`, `meta` | bookkeeping of the sync | – |
@@ -158,7 +160,10 @@ A new **synced** table (copied to MongoDB) also needs:
 * a value in `_DEFAULTS` (`db/sync.py`) for a NOT NULL column whose default is not `""`,
   or `0.0` for `*_at` / `ts`;
 * its name in `LIBRARY` if backups should carry it and the start-up pull should bring
-  it back. Tables that only matter while the bot runs stay out.
+  it back. Tables that only matter while the bot runs stay out;
+* or its name in `PRIVATE` if the start-up pull should bring it back but a backup must
+  never carry it (`api_keys`: a backup made before a key was deleted would revive it).
+  `make_backup` empties these tables in its copy.
 
 A new column of a synced table: `ALTER TABLE` in a new migration, the column in
 `SYNCED`, and a `_DEFAULTS` value if needed. Old backups still merge, because only the

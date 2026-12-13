@@ -13,6 +13,7 @@ import time
 from aiohttp import web
 
 from telebatch.bot.views import QUALITIES
+from telebatch.core.apibatches import ApiError
 from telebatch.core.batchfile import batch_name, dump_batch, parse_batch
 from telebatch.core.live import NOT_SAVED
 from telebatch.core.models import Job, Run, State
@@ -79,6 +80,7 @@ def run_view(run: Run, name: str) -> dict:
     return {"id": run.id, "name": run.name, "user_id": str(run.user_id), "user": name, "total": run.total,
             "settled": run.settled, "percent": round(run.percent, 1), "eta": round(run.eta()),
             "counts": {o.value: n for o, n in run.counts.items()}, "started": run.started,
+            "via": "api" if run.tag else "",
             "waiting": waiting, "hidden": max(0, waiting - QUEUE_PREVIEW), "jobs": [job_view(j) for j in shown]}
 
 
@@ -274,6 +276,7 @@ async def system(request: web.Request) -> web.Response:
     return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last, clock=clock.describe(),
               database=database,
               users=[{"id": uid, "note": note} for uid, note in users.items()],
+              api=await app.apibatches.summary(),
               sources=[src.name for src in app.sources.sources], cookies=bool(await app.store.get("secret:cookies")),
               # The values in use (live over env), and which were changed live.
               settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
@@ -374,6 +377,36 @@ async def delete_var(request: web.Request) -> web.Response:
     return ok(entries=variables.describe(SHARED)) if gone else fail("That one is already gone.", 404)
 
 
+# ── API keys and batches from programs (docs/API.md) ────────────────
+async def api_keys(request: web.Request) -> web.Response:
+    app = app_of(request)
+    return ok(keys=await app.apikeys.describe(), users=await app.apikeys.people(),
+              enabled=app.settings.api_enabled)
+
+
+async def make_api_key(request: web.Request) -> web.Response:
+    """The only answer that ever contains a key."""
+    data = await body(request)
+    key, entry = await app_of(request).apikeys.create(str(data.get("name") or ""), data.get("user_id"))
+    return ok(key=key, entry=entry)
+
+
+async def drop_api_key(request: web.Request) -> web.Response:
+    return ok() if await app_of(request).apikeys.revoke(request.match_info["id"]) else fail("No such key.", 404)
+
+
+async def api_batches(request: web.Request) -> web.Response:
+    return ok(batches=await app_of(request).apibatches.recent(number(request, "limit", 20, 1, 100)))
+
+
+async def cancel_api_batch(request: web.Request) -> web.Response:
+    batches = app_of(request).apibatches
+    try:
+        return ok(**await batches.cancel(await batches.find(request.match_info["id"])))
+    except ApiError as e:
+        return fail(e.message, e.status)
+
+
 def register(r: web.UrlDispatcher) -> None:
     r.add_get("/api/status", status)
     r.add_get("/api/stream", stream)
@@ -402,3 +435,8 @@ def register(r: web.UrlDispatcher) -> None:
     r.add_get("/api/vars", list_vars)
     r.add_put("/api/vars", put_var)
     r.add_delete("/api/vars/{name}", delete_var)
+    r.add_get("/api/keys", api_keys)
+    r.add_post("/api/keys", make_api_key)
+    r.add_delete("/api/keys/{id}", drop_api_key)
+    r.add_get("/api/apibatches", api_batches)
+    r.add_post("/api/apibatches/{id}/cancel", cancel_api_batch)

@@ -29,10 +29,19 @@ SYNCED: dict[str, tuple[str, ...]] = {
     "failures": ("id", "ts", "user_id", "batch_id", "batch_name", "title", "url", "stage",
                  "reason", "detail", "command", "payload", "resolved", "updated_at"),
     "kv": ("id", "value", "updated_at", "deleted"),
+    "api_keys": ("id", "user_id", "name", "hint", "digest", "created_at", "last_used_at",
+                 "updated_at", "deleted"),
+    "api_batches": ("id", "key_id", "key_name", "user_id", "name", "batch_id", "quality", "forced",
+                    "total", "uploaded", "existing", "failed", "cancelled", "state", "note",
+                    "client_ref", "created_at", "finished_at", "updated_at"),
 }
 
 # The library: what a backup carries and what two databases can merge.
 LIBRARY = ("files", "batches", "batch_items", "failures", "kv")
+
+# Synced and pulled at start, but never in a backup: a backup is a file in a
+# chat, and one made before a key was deleted would bring that key back.
+PRIVATE = ("api_keys", "api_batches")
 
 _V1 = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -163,12 +172,34 @@ END;
 # loaded a second time, and its running file is never blamed for a crash.
 _QUEUE_OWNER = "ALTER TABLE queue ADD COLUMN owner TEXT NOT NULL DEFAULT '';"
 
+# The batch API (core/apibatches.py, web/apiv1.py). Keys are stored as their
+# SHA-256 only. api_batches counts every outcome of a submission in the
+# transaction that records it (store._event), so its numbers survive crashes.
+_API = """
+CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '',
+    hint TEXT NOT NULL DEFAULT '', digest TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+    last_used_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+
+CREATE TABLE api_batches (
+    id TEXT PRIMARY KEY, key_id TEXT NOT NULL DEFAULT '', key_name TEXT NOT NULL DEFAULT '',
+    user_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', batch_id TEXT NOT NULL DEFAULT '',
+    quality TEXT NOT NULL DEFAULT '', forced INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+    uploaded INTEGER NOT NULL DEFAULT 0, existing INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'open', note TEXT NOT NULL DEFAULT '', client_ref TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL, finished_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+CREATE INDEX api_batches_key ON api_batches(key_id, created_at);
+CREATE INDEX api_batches_state ON api_batches(state, created_at);
+""" + outbox_triggers("api_keys", "api_batches")
+
 # Migration n brings a database to `PRAGMA user_version` n. Each script runs
 # in its own transaction (no BEGIN/COMMIT inside) and must stand on its own:
 # migrations are written in parallel, and a merge may put them in any order.
 MIGRATIONS: list[str] = [
     _V1 + outbox_triggers(*_V1_SYNCED),  # 1: the first release (never edit)
     _QUEUE_OWNER,                         # queue.owner: rows of this process are not resumed
+    _API,                                 # batch API: keys and submissions
     # Append new scripts here, one per change.
 ]
 

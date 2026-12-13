@@ -482,12 +482,13 @@ class SyncedTest(CoreTest):
         remote = BrokenQueueRemote()
         remote.tables["kv"] = {"setting:heavy_slots": {"id": "setting:heavy_slots", "value": "5",
                                                         "updated_at": 2e9, "deleted": 0}}
-        async with self.core(remote=remote) as core:
-            with self.assertLogs("telebatch.sync", logging.WARNING):
+        # Around the start too: the pull may fail before `core` is even returned.
+        with self.assertLogs("telebatch.sync", logging.WARNING):
+            async with self.core(remote=remote) as core:
                 async with asyncio.timeout(10):
                     await core.sync.ready.wait()
-            self.assertTrue(remote.broke)
-            self.assertEqual(core.settings.heavy_slots, 5, "applied before `ready`, though the pull failed later")
+                self.assertTrue(remote.broke)
+                self.assertEqual(core.settings.heavy_slots, 5, "applied before `ready`, though the pull failed later")
 
     async def test_pull_applies_while_running_and_tombstones_win(self):
         remote = MemoryRemote()

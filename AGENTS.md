@@ -33,6 +33,10 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   masker: deployment secrets + the variables' `redact`). Values go only to their listed
   domains (headers checked per redirect hop); re-pointing a saved value needs the value.
   Variables are `secret:vars*` kv rows (never in a backup); don't move them into `user:<id>`.
+- `/api/v1` (programs, `web/apiv1.py`) takes only a key in a header; the dashboard's `/api/*`
+  only the session. API keys: only their SHA-256 is stored; the key appears in exactly one
+  answer and never in a log, message or backup. API batch counts live in `store._event`
+  (`_count_api`); a new way of recording an outcome must count through it too.
 - Times are stored as Unix seconds (UTC) and the JSON API sends numbers. Text for people
   goes through `utils/clock.py` (`clock.stamp(ts)`, `clock.fmt(ts, pattern)`) or, in the
   browser, `when()` / `clockTime()` / `fullTime()` from `core.js`. Never `time.strftime`,

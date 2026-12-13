@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from telebatch.core.models import Job, Lane, Part
+from telebatch.db.apitables import ApiTables
 from telebatch.db.remote import MemoryRemote
 from telebatch.db.sqlite import Database
 from telebatch.db.store import StoreError, restore_library
@@ -21,6 +22,15 @@ async def upload(core: Core, n, batch="B", title=None):
     await core.store.job_uploaded(job(n, batch_id, batch, title=title), [Part(-1001, n, f"https://t.me/c/1/{n}", 10)],
                                   "video", "fake")
     return batch_id
+
+
+async def api_batch(core: Core, batch_id: str, total: int = 5, state: str = "open", created: float = 1.0):
+    await core.db.write(lambda c: c.execute(
+        "INSERT INTO api_batches (id, key_id, key_name, user_id, name, total, state, created_at, updated_at) "
+        "VALUES (?, 'k1', 'Script', 1, 'B', ?, ?, ?, ?)", (batch_id, total, state, created, created)) and None)
+
+
+KEY_ROW = {"id": "a1b2c3d4e5f6", "user_id": 1, "name": "Nightly", "hint": "tbk_abcd…", "digest": "d" * 64}
 
 
 class DatabaseTest(CoreTest):
@@ -192,8 +202,59 @@ class DatabaseTest(CoreTest):
         async with self.core() as core:
             await core.db.write(lambda c: c.executemany(
                 "INSERT INTO events (ts, outcome) VALUES (?, 'uploaded')", [(i,) for i in range(5200)]) and None)
+            for n in range(520):
+                await api_batch(core, f"done{n:04}", state="done", created=1000 + n)
+            for n in range(3):
+                await api_batch(core, f"open{n}", created=n)  # older than all of them, but open
             await core.store.housekeeping()
             self.assertEqual(await core.db.value("SELECT COUNT(*) FROM events"), 5000)
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM api_batches WHERE state = 'open'"), 3)
+            kept = [r["id"] for r in await core.db.rows("SELECT id FROM api_batches WHERE state = 'done' ORDER BY id")]
+            self.assertEqual((len(kept), kept[0]), (500, "done0020"), "the newest 500 finished ones")
+
+    async def test_api_counts_are_part_of_each_outcome(self):
+        """Counted in the transaction that records the outcome, so a crash
+        can't make them disagree; files without a tag touch nothing."""
+        async with self.core() as core:
+            await api_batch(core, "t1")
+            await api_batch(core, "t2")
+            tagged = [job(n) for n in range(1, 6)]
+            for j in tagged:
+                j.tag = "t1"
+            plain = job(9)
+            await core.store.job_uploaded(tagged[0], [Part(-1001, 1, "", 10)], "video", "fake")
+            await core.store.jobs_existing([tagged[1], tagged[2]])
+            tagged[3].reason = "gone"
+            await core.store.job_failed(tagged[3])
+            await core.store.jobs_cancelled([tagged[4], plain])
+            await core.store.job_uploaded(plain, [Part(-1001, 2, "", 10)], "video", "fake")
+            rows = {r["id"]: dict(r) for r in await core.db.rows(
+                "SELECT id, uploaded, existing, failed, cancelled FROM api_batches")}
+            self.assertEqual(rows["t1"], {"id": "t1", "uploaded": 1, "existing": 2, "failed": 1, "cancelled": 1})
+            self.assertEqual(rows["t2"], {"id": "t2", "uploaded": 0, "existing": 0, "failed": 0, "cancelled": 0})
+            failed = await core.db.value("SELECT payload FROM failures")
+            self.assertIn('"tag": "t1"', failed)
+
+    async def test_backups_never_carry_api_keys(self):
+        """A backup made before a key was deleted must not bring it back."""
+        async with self.core(remote=MemoryRemote()) as core:
+            await upload(core, 1)
+            tables = ApiTables(core.store)
+            await tables.add_key(KEY_ROW)
+            await api_batch(core, "t1")
+            backup = await core.store.make_backup(self.folder / "backup.db.gz")
+            self.assertEqual(len(await tables.keys()), 1, "the live database keeps them")
+        raw = gzip.decompress(backup.read_bytes())
+        self.assertNotIn(KEY_ROW["digest"].encode(), raw)
+        plain = self.folder / "plain.db"
+        plain.write_bytes(raw)
+        conn = sqlite3.connect(plain)
+        try:
+            for table in ("api_keys", "api_batches", "outbox", "queue"):
+                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        finally:
+            conn.close()
 
 
 class SyncTest(CoreTest):
@@ -231,6 +292,27 @@ class SyncTest(CoreTest):
             self.assertEqual(await again.store.get("user:1"), {"q": 1})
             resume, _ = await again.store.queue_load(2)
             self.assertEqual([j.file_id for j in resume], ["f77"])
+
+    async def test_api_tables_come_back_from_the_remote(self):
+        remote = MemoryRemote()
+        async with self.core(remote=remote) as core:
+            tables = ApiTables(core.store)
+            await tables.add_key(KEY_ROW)
+            await tables.add_key({**KEY_ROW, "id": "000000000002", "name": "Old", "digest": "e" * 64})
+            await api_batch(core, "t1", total=3)
+            await core.db.write(lambda c: c.execute("UPDATE api_batches SET uploaded = 2, updated_at = 5 "
+                                                    "WHERE id = 't1'") and None)
+            self.assertTrue(await tables.delete_key("000000000002"))
+            self.assertFalse(await tables.delete_key("000000000002"), "once")
+            await self.settle(core)
+            self.assertEqual(self.rows(remote, "api_keys")["000000000002"]["deleted"], 1)
+        async with self.core(remote=remote, folder=self.folder / "fresh") as again:
+            await self.settle(again)
+            tables = ApiTables(again.store)
+            self.assertEqual([k["name"] for k in await tables.keys()], ["Nightly"], "a deleted key stays deleted")
+            self.assertEqual((await tables.keys())[0]["digest"], KEY_ROW["digest"])
+            row = await tables.batch("t1")
+            self.assertEqual((row["total"], row["uploaded"], row["failed"], row["state"]), (3, 2, 0, "open"))
 
     async def test_pull_does_not_echo(self):
         remote = MemoryRemote()

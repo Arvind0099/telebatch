@@ -4,7 +4,7 @@ import time
 from types import SimpleNamespace
 
 from telebatch.app import App
-from telebatch.core.models import Item, Lane, Outcome, State
+from telebatch.core.models import Item, Job, Lane, Outcome, State
 from tests.helpers import CoreTest, FakeSource, FakeStorage, links
 
 
@@ -183,6 +183,72 @@ class SchedulerTest(CoreTest):
             await again.idle()
             self.assertEqual(await again.db.value("SELECT COUNT(*) FROM files"), 40)
             self.assertEqual(await again.db.value("SELECT MAX(crashes) FROM queue"), None)
+
+    async def test_api_batches_keep_their_tag_through_a_restart(self):
+        """Two API batches into one library batch stay two runs after a
+        restart (the API finds them by tag); a plain one stays untagged."""
+        async with self.core(source=FakeSource(delay=30)) as core:
+            first = await core.scheduler.submit(1, "Shared", links("a1", "a2"), tag="t1")
+            second = await core.scheduler.submit(1, "shared", links("b1", "b2"), tag="t2")
+            plain = await core.scheduler.submit(1, "Shared", links("c1"))
+            self.assertEqual({first.batch_id, second.batch_id, plain.batch_id}, {first.batch_id})
+            self.assertEqual((first.tag, second.tag, plain.tag), ("t1", "t2", ""))
+            self.assertIs(core.scheduler.run_for_tag("t2"), second)
+            self.assertIsNone(core.scheduler.run_for_tag(""))
+            await self.wait_for(lambda: len(core.scheduler._downloading) == 2)
+            await core.scheduler.stop()
+        async with self.core() as again:
+            runs = {run.tag: run for run in await again.scheduler.resume()}
+            self.assertEqual(set(runs), {"t1", "t2", ""})
+            self.assertEqual({t: sorted(j.title for j in r.jobs.values()) for t, r in runs.items()},
+                             {"t1": ["Title a1", "Title a2"], "t2": ["Title b1", "Title b2"], "": ["Title c1"]})
+            self.assertTrue(all(j.tag == t for t, r in runs.items() for j in r.jobs.values()))
+            self.assertIs(again.scheduler.run_for_tag("t1"), runs["t1"])
+            self.assertNotEqual(runs["t1"].id, first.id, "a new run id, the same tag")
+            await again.idle()
+
+    async def test_api_counts_survive_a_hard_kill(self):
+        """Each outcome is counted in the transaction that records it: after
+        a kill and a resume the counts add up to the batch, nothing twice."""
+        core = self.core(source=FakeSource(delay=0.03))
+        await core.__aenter__()
+        await core.db.write(lambda c: c.execute(
+            "INSERT INTO api_batches (id, name, total, created_at, updated_at) VALUES ('t1', 'A', 30, 1, 1)") and None)
+        await core.scheduler.submit(1, "A", links(*[f"k{i}" for i in range(28)], "gone", "fail"), tag="t1")
+        await self.wait_for(lambda: len(core.storage.uploaded) >= 6)
+        await core.kill()
+        async with self.core() as again:
+            runs = await again.scheduler.resume()
+            self.assertEqual([r.tag for r in runs], ["t1"])
+            await again.idle()
+            row = await again.db.row("SELECT uploaded, existing, failed, cancelled FROM api_batches WHERE id = 't1'")
+            self.assertEqual(row["uploaded"] + row["existing"], 28)
+            self.assertEqual((row["failed"], row["cancelled"]), (2, 0))
+            self.assertEqual(await again.db.value("SELECT COUNT(*) FROM files"), 28)
+
+    async def test_a_retry_does_not_count_toward_the_api_batch(self):
+        async with self.core() as core:
+            await core.db.write(lambda c: c.execute(
+                "INSERT INTO api_batches (id, name, total, created_at, updated_at) VALUES ('t1', 'A', 2, 1, 1)") and None)
+            core.storage.fail = True
+            await core.scheduler.submit(1, "A", links("a", "b"), tag="t1")
+            await core.idle()
+            core.storage.fail = False
+            runs = await core.scheduler.retry(user_id=1)
+            self.assertEqual([r.tag for r in runs], [""])
+            await core.idle()
+            self.assertEqual(runs[0].counts[Outcome.UPLOADED], 2)
+            row = await core.db.row("SELECT uploaded, failed FROM api_batches WHERE id = 't1'")
+            self.assertEqual(dict(row), {"uploaded": 0, "failed": 2}, "the API batch ended with two failures")
+
+    def test_the_tag_is_saved_only_when_set(self):
+        plain = Job(user_id=1, batch_id="b", batch_name="B", position=1, title="t", url="http://x/1", file_id="f1",
+                    quality="720", lane=Lane.HEAVY)
+        self.assertNotIn("tag", plain.payload(), "rows without one stay as they were")
+        plain.tag = "t1"
+        back = Job.restore(user_id=1, batch_id="b", batch_name="B", payload=plain.payload())
+        self.assertEqual(back.tag, "t1")
+        self.assertEqual(Job.restore(user_id=1, batch_id="b", batch_name="B", payload={"url": "u", "file_id": "f"}).tag, "")
 
     async def test_only_the_running_file_is_blamed_for_a_crash(self):
         core = self.core(source=FakeSource(delay=30), heavy_slots=1)
