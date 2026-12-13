@@ -124,11 +124,15 @@ class Store:
         self.boot_id = uuid.uuid4().hex[:12]
         self.rescued = 0                                  # uploads kept in the rescue journal
         self.on_rescue: list[Callable[[str], Any]] = []   # called with the reason, on the event loop
+        sync.on_merged.append(self._forget_kv)  # pulled kv rows must not hide behind the cache
 
     @property
     def rescue_path(self) -> Path:
         """Uploads Telegram accepted that the library could not record."""
         return self.db.path.with_name("rescue.jsonl")
+
+    async def _forget_kv(self) -> None:
+        self._kv.clear()
 
     async def _write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         result = await self.db.write(fn)
@@ -517,22 +521,25 @@ class Store:
                                               "WHERE id = ?", (time.time(), key)) and None)
         self._kv.put(key, (None,))
 
-    async def items(self, prefix: str) -> dict[str, Any]:
+    async def items(self, prefix: str, *, strip: bool = False) -> dict[str, Any]:
         """Every live key/value row whose key starts with `prefix` (exactly,
-        case included). Read from SQLite each time, not cached."""
-        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        rows = await self.db.rows("SELECT id, value FROM kv WHERE id LIKE ? ESCAPE '\\' AND deleted = 0",
-                                  (pattern,))
+        case included), keyed by its id, or by the rest of it with `strip`.
+        Straight from SQLite each time, not the cache: after a pull or a
+        restore this is what is really there. A row that is not JSON, or
+        holds null, is left out; the rest still load."""
+        if not prefix:
+            raise ValueError("a prefix is needed")
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)  # an index range, not LIKE ('_' is a wildcard there)
+        rows = await self.db.rows("SELECT id, value FROM kv WHERE id >= ? AND id < ? AND deleted = 0",
+                                  (prefix, upper))
         out: dict[str, Any] = {}
         for row in rows:
-            if not row["id"].startswith(prefix):  # LIKE ignores case
-                continue
             try:
                 value = json.loads(row["value"])
-            except ValueError:
+            except (TypeError, ValueError):
                 continue
             if value is not None:
-                out[row["id"]] = value
+                out[row["id"][len(prefix):] if strip else row["id"]] = value
         return out
 
     # ── the library file: state, rescue journal ────────────────────
@@ -767,6 +774,7 @@ class Store:
         self._totals.clear()
         self.sync.nudge()
         counts["unreadable"] = unreadable
+        await self.sync.after_merge()  # restored settings apply at once
         return counts
 
     async def housekeeping(self) -> None:

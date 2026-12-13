@@ -20,7 +20,7 @@ from telebatch.web.security import COOKIE, HEADERS, TTL, Sessions, client_addres
 LOG = logging.getLogger("telebatch.web")
 
 HERE = Path(__file__).parent
-PAGES = ("queue", "library", "failed", "history", "logs", "system")
+PAGES = ("queue", "library", "failed", "history", "logs", "system", "settings")
 OPEN = ("/health", "/login", "/static/")
 
 

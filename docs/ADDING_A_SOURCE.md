@@ -34,7 +34,7 @@ only `fetch` gets it filled in (`ctx.url`).
 | `await ctx.run([...])` | run a program: timeouts, kill on cancel and the failure log are taken care of |
 | `ctx.progress.start("Downloading")`, `.update(done, total)`, `.set(percent)` | the live card |
 | `ctx.cookies_file` | a private copy of the owner's cookies, or `None` |
-| `ctx.settings` | limits and timeouts |
+| `ctx.settings` | limits and timeouts, live: `/control` may change them while the bot runs. Read a value where you use it (`ctx.settings.max_file_mb`), once per decision, never into a module constant |
 
 Raise
 

@@ -1,7 +1,7 @@
 import {$, $$, api, debounce, esc, icon, toast} from './core.js';
 
 /* ── pages: one module each, swapped without a reload ── */
-const PAGES = {queue: 'Queue', library: 'Library', failed: 'Failed', history: 'History', logs: 'Logs', system: 'System'};
+const PAGES = {queue: 'Queue', library: 'Library', failed: 'Failed', history: 'History', logs: 'Logs', system: 'System', settings: 'Settings'};
 let leave = null, current = '';
 
 async function show(path, push = true) {

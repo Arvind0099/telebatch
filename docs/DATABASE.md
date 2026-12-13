@@ -37,7 +37,7 @@ waits (`Database.OPEN_WAIT`, 25 s) and then raises `NotReady`: the dashboard ans
 | `batch_stats` | number of files per batch, kept by triggers | – |
 | `queue` | unfinished work; `owner` is the process that runs it | yes |
 | `failures` | what failed and why, newest 3,000 | yes |
-| `kv` | settings, users, thumbnails, cookies, variables | yes |
+| `kv` | live settings (`setting:<key>`), users, thumbnails, cookies and variables (`secret:…`, never in a backup) | yes |
 | `events` | how every file ended, newest 5,000 | – |
 | `items_fts` | full-text index of titles (if SQLite has FTS5) | – |
 | `outbox`, `meta` | bookkeeping of the sync | – |
@@ -48,6 +48,19 @@ Triggers fill `batch_stats`, `items_fts` and `outbox`, so no code path can forge
 variables, `secret:vars:<user id>` with a user's own) are synced to MongoDB but never
 go into a Telegram backup. On a new disk they come back only from MongoDB, so the
 variables are loaded after its first pull (`SyncEngine.ready`).
+
+### Live settings in `kv`
+
+A setting changed with `/control` or the *Settings* page is one row,
+`id = "setting:<key>"`, `value` = its JSON value in the unit shown (`job_timeout`
+in minutes). No row means "the environment's value". *Back to default* marks the
+row `deleted = 1` (a tombstone) instead of removing it, so an older copy in MongoDB
+or in a backup can't bring the old value back. Rows that don't parse (an unknown
+key, a value out of range) are skipped with a warning; the default applies.
+`Store.items("setting:", strip=True)` reads them straight from SQLite (not the kv cache).
+After a pull that brought kv rows, and after `/restore`, `SyncEngine.after_merge()`
+lets the settings (and the kv cache) catch up, before `sync.ready` on the first pull.
+No migration is needed to add a setting.
 
 ## Sync rules
 

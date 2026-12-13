@@ -18,6 +18,9 @@ Rules
   fill the disk.
 * While stopping, nothing is settled: the queue in the database stays as it
   is and the next start continues.
+* Slot counts are live settings, read on every dispatch: a raise starts
+  waiting work at once (the change calls `wake()`), a lowering lets running
+  work finish and only holds back new starts. Nothing running is stopped.
 """
 from __future__ import annotations
 
@@ -34,6 +37,7 @@ import aiohttp
 
 from telebatch.config import Settings
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
+from telebatch.core.live import Runtime
 from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
 from telebatch.core.variables import Variables
 from telebatch.db.integrity import is_damage
@@ -80,7 +84,7 @@ class LaneQueue:
 
 
 class Scheduler:
-    def __init__(self, settings: Settings, store: Store, sources: Registry, storage: Storage,
+    def __init__(self, settings: Settings | Runtime, store: Store, sources: Registry, storage: Storage,
                  http: aiohttp.ClientSession,
                  cookies: Callable[[Path], Awaitable[Path | None]] | None = None,
                  variables: Variables | None = None):
@@ -91,7 +95,6 @@ class Scheduler:
         self.finished: deque[Run] = deque(maxlen=KEEP_FINISHED)
         self.on_finished: list[Callable[[Run], Awaitable[None]]] = []
 
-        self._limits = {Lane.HEAVY: settings.heavy_slots, Lane.LIGHT: settings.light_slots}
         self._waiting = {lane: LaneQueue() for lane in Lane}
         self._downloading: dict[str, Job] = {}
         self._uploading: dict[str, Job] = {}
@@ -235,6 +238,13 @@ class Scheduler:
         self._finish_run(run)
 
     # ── dispatching (no awaits in here) ─────────────────────────────
+    def wake(self) -> None:
+        """Look at the slots again (a slot setting changed)."""
+        self._wake.set()
+
+    def _limit(self, lane: Lane) -> int:
+        return self.settings.heavy_slots if lane is Lane.HEAVY else self.settings.light_slots
+
     async def _dispatch_loop(self) -> None:
         while True:
             await self._wake.wait()
@@ -250,7 +260,7 @@ class Scheduler:
     def _fill_downloads(self) -> None:
         busy = Counter(job.lane for job in self._downloading.values())
         for lane, queue in self._waiting.items():
-            while busy[lane] < self._limits[lane] and not self._stopping:
+            while busy[lane] < self._limit(lane) and not self._stopping:
                 if self._ready_count >= self.settings.ready_limit:
                     return  # uploads are behind; every finished upload wakes us again
                 job = queue.pop()
@@ -322,15 +332,17 @@ class Scheduler:
         if not candidates:
             raise PermanentError("no source can handle this link")
         last: BaseException = PermanentError("no source can handle this link")
+        attempts = self.settings.attempts  # once: a change applies to the next file, never half-way
         for source in candidates:
-            for attempt in range(1, self.settings.attempts + 1):
+            for attempt in range(1, attempts + 1):
                 work_dir = self._work_dir(job)
                 await in_thread(_fresh_dir, work_dir)
                 context = FetchContext(job, work_dir, self.settings, self._http,
                                        await self._cookies(work_dir) if self._cookies else None,
                                        filled_url=url, variables=self.variables)
+                limit = self.settings.job_timeout + 60  # a safety net; ctx.run stops a program first
                 try:
-                    async with asyncio.timeout(self.settings.job_timeout + 60):
+                    async with asyncio.timeout(limit):
                         fetched = await source.fetch(context)
                     if not fetched.path.is_file() or not fetched.path.stat().st_size:
                         raise JobError("finished, but produced no file", "", job.command)
@@ -342,7 +354,7 @@ class Scheduler:
                     raise
                 except Exception as e:
                     last = e
-                    if is_permanent(e) or attempt == self.settings.attempts:
+                    if is_permanent(e) or attempt == attempts:
                         # A generic source failing is no reason to try the
                         # last-resort one: its answer would be less useful.
                         raise
@@ -536,8 +548,8 @@ class Scheduler:
     # ── looking in ──────────────────────────────────────────────────
     def slots(self) -> dict:
         busy = Counter(job.lane for job in self._downloading.values())
-        out = {lane.value: {"busy": busy[lane], "limit": limit, "waiting": len(self._waiting[lane])}
-               for lane, limit in self._limits.items()}
+        out = {lane.value: {"busy": busy[lane], "limit": self._limit(lane), "waiting": len(self._waiting[lane])}
+               for lane in Lane}
         out["upload"] = {"busy": len(self._uploading), "limit": self.settings.upload_slots,
                          "waiting": self._ready_count}
         return out

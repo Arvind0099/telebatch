@@ -1,7 +1,7 @@
 # Notes for AI assistants
 
 Read `docs/ARCHITECTURE.md` ("Rules worth keeping") and `docs/DATABASE.md` before
-changing the scheduler or the database. Run `python -m pytest` and `ruff check .`.
+changing the scheduler or the database. Run `python -m pytest` and `python -m ruff check .`.
 
 - One event loop: nothing in a coroutine may block. Database work through `Database`,
   files through `utils/aio.in_thread`, programs through `utils/proc.run`.
@@ -15,6 +15,16 @@ changing the scheduler or the database. Run `python -m pytest` and `ruff check .
 - No aggregates over `files` / `batch_items` in a request; use `batch_stats`.
 - Settings only through `config.py`; no default credentials; secrets never in logs,
   backups or messages.
+- Live settings (limits, slots, timeouts, …): a new one is a field on `Settings` plus ONE
+  `Setting(...)` line in `config.TUNABLES` (its env var, range, unit, help). Read it where
+  it is used as `app.settings.X` / `ctx.settings.X` (a `Runtime`: live value over env),
+  once per decision; never copy it into a constant, default argument or `__init__`
+  attribute. Something that must react at once (resize, re-level) registers
+  `app.live.on_change(key, cb)`; `cb` is quick and never blocks. Credentials, ids, chats,
+  paths, Mongo, host/port and dashboard secrets stay env-only (`app.env`).
+  `web=False` keeps a setting off the dashboard (then only `/control` shows it).
+- Bot commands live in `bot/*.py` with `@command` / `@button`; a new module must be
+  imported in `bot/client.py` (that import registers it). Button data ≤ 64 bytes, no state.
 - Bot texts are HTML: escape everything. Dashboard: `esc()` everything.
 - Variables (`core/variables.py`, docs/VARIABLES.md): a link's `{{NAME}}` is filled in only
   in `Scheduler._fetch` into `FetchContext.url`; `job.url`, the queue, failures and the

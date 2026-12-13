@@ -79,7 +79,7 @@ class YtDlpSource(Source):
             "--ignore-config", "--no-playlist", "--no-color", "--newline", "--no-mtime",
             "--progress-template", f"download:{_MARK}%(progress)j",
             "--socket-timeout", "30", "--retries", "4", "--fragment-retries", "8",
-            "--retry-sleep", "exp=1:20", "--concurrent-fragments", "4",
+            "--retry-sleep", "exp=1:20", "--concurrent-fragments", str(s.fragment_connections),
             # Without this a missing fragment is skipped silently and the
             # result is a video with holes.
             "--abort-on-unavailable-fragments",
@@ -90,8 +90,9 @@ class YtDlpSource(Source):
             argv += ["--extract-audio", "--audio-format", "m4a"]
         else:
             argv += ["--merge-output-format", "mp4"]
-        if s.max_file_mb:
-            argv += ["--max-filesize", f"{s.max_file_mb}M"]
+        largest = s.max_file_mb  # live: read once
+        if largest:
+            argv += ["--max-filesize", f"{largest}M"]
         if ctx.cookies_file:
             argv += ["--cookies", str(ctx.cookies_file.resolve())]
         return [*argv, *extra, "--", ctx.url]  # "--": a link can never become an option

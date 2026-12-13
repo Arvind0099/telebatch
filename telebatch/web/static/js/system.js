@@ -1,7 +1,7 @@
 import {$, api, ask, esc, icon, latest, setNumber, size, span, stat, toast, when} from './core.js';
 import {mountVars} from './vars.js';
 
-const NAMES = {heavy_slots: 'Video slots', light_slots: 'Document slots', upload_slots: 'Upload slots', ready_limit: 'Waiting uploads, at most', attempts: 'Attempts per file', split_mb: 'Split above (MB)', backup_hours: 'Backup every (hours)', auto_resume: 'Resume after a restart'};
+const NAMES = {heavy_slots: 'Video slots', light_slots: 'Document slots', upload_slots: 'Upload slots', ready_limit: 'Waiting uploads, at most', attempts: 'Attempts per file', split_mb: 'Split above', backup_hours: 'Backup every', auto_resume: 'Resume after a restart'};
 
 export function mount(page) {
   page.innerHTML = `
@@ -11,7 +11,7 @@ export function mount(page) {
     ${stat('Files', 'nI', 'video')}${stat('Database', 'nDb', 'db')}${stat('Cache hits', 'nC', 'memory')}${stat('Cookies', 'nK', 'lock')}
   </section>
   <div class="two"><section class="tile"><div class="top"><span class="label">Who has access</span><span class="gl">${icon('users')}</span></div><div id="users"></div><div class="row spaced"><button class="btn sm" id="addUser">${icon('plus')} Add user</button></div></section>
-  <section class="tile"><div class="label">Settings · changed through the environment</div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>
+  <section class="tile"><div class="top"><span class="label">Settings · live</span><a class="btn sm" href="/settings">Change</a></div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>
   <section class="tile spaced" id="varsTile" aria-label="Variables"></section>`;
   const el = id => $('#' + id, page);
   let pending = false;  // a restore did not work: a backup needs a "yes"
@@ -33,8 +33,9 @@ export function mount(page) {
     setNumber(el('nI'), d.totals.items);
     el('nDb').textContent = size(d.system.db_size); el('nC').textContent = d.cache.hit_rate + '%'; el('nK').textContent = d.cookies ? 'Set' : 'None';
     el('users').innerHTML = d.users.map(u => `<div class="lrow"><span class="grow"><b>${esc(u.note || 'User')}</b> <span class="sub mono">${esc(u.id)}</span></span><button class="btn ico bad" data-deny="${esc(u.id)}" aria-label="Remove">${icon('x')}</button></div>`).join('') || '<div class="sub spaced">Only the owners and sudo users from the configuration.</div>';
-    el('settings').innerHTML = Object.entries(NAMES).map(([k, n]) => `<div class="lrow"><span class="grow">${n}</span><b class="mono">${esc(d.settings[k])}</b></div>`).join('')
-      + `<div class="lrow"><span class="grow">Time zone</span><b class="mono">${esc([d.clock.zone, d.clock.label, d.clock.offset].join(' · '))}</b></div>`
+    const changed = new Set(d.changed || []), shown = d.shown || {};
+    el('settings').innerHTML = Object.entries(NAMES).map(([k, n]) => `<div class="lrow"><span class="grow">${n}${changed.has(k) ? ' <span class="chip a1">changed</span>' : ''}</span><b class="mono">${esc(shown[k] ?? d.settings[k])}</b></div>`).join('')
+      + `<div class="lrow"><span class="grow">Time zone${changed.has('timezone') ? ' <span class="chip a1">changed</span>' : ''}</span><b class="mono">${esc([d.clock.zone, d.clock.label, d.clock.offset].join(' · '))}</b></div>`
       + `<div class="lrow"><span class="grow">Up for</span><b class="mono">${span(d.system.uptime)}</b></div>`;
     el('sources').innerHTML = d.sources.map(n => `<span class="chip a2">${esc(n)}</span>`).join('');
   });

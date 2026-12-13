@@ -8,7 +8,9 @@ from pathlib import Path
 
 from aiohttp import web
 
+from telebatch.config import live_specs
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL
+from telebatch.core.live import LiveSettings, Runtime
 from telebatch.core.models import Job, Lane, Outcome
 from telebatch.core.scheduler import Scheduler
 from telebatch.sources import FetchContext, Registry
@@ -160,6 +162,22 @@ class SourceTest(CoreTest):
         self.assertEqual((info.duration, info.width, info.height), (2, 640, 360))
         self.assertIn("yt_dlp", ctx.job.command)
         self.assertEqual(Registry.discover().best(ctx.url).name, "yt-dlp")
+
+    async def test_ytdlp_follows_live_settings(self):
+        ctx = self.context("https://example.com/video.m3u8", max_file_mb=0)
+        argv = YtDlpSource().command(ctx)
+        self.assertEqual(argv[argv.index("--concurrent-fragments") + 1], "8")
+        self.assertNotIn("--max-filesize", argv)
+        live, stored = LiveSettings(live_specs(ctx.settings)), {}
+
+        async def save(key, value):
+            stored[key] = value
+        live.attach_store(lambda: stored, save, stored.pop)
+        await live.set("fragment_connections", 3)
+        await live.set("max_file_mb", 500)
+        argv = YtDlpSource().command(replace(ctx, settings=Runtime(ctx.settings, live)))
+        self.assertEqual(argv[argv.index("--concurrent-fragments") + 1], "3")
+        self.assertEqual(argv[argv.index("--max-filesize") + 1], "500M")
 
     async def test_ytdlp_errors_are_readable(self):
         with self.assertRaises(JobError) as caught:

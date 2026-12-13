@@ -15,6 +15,7 @@ import aiohttp
 
 from telebatch.config import Settings
 from telebatch.core.errors import JobError, PermanentError
+from telebatch.core.live import Runtime
 from telebatch.core.models import Job, Lane
 from telebatch.core.variables import VarSpec
 from telebatch.utils import proc
@@ -63,7 +64,7 @@ class FetchContext:
     this job alone and is deleted afterwards, whatever happens."""
     job: Job
     work_dir: Path
-    settings: Settings
+    settings: Settings | Runtime  # live: read a value when you use it, never keep it
     http: aiohttp.ClientSession
     cookies_file: Path | None = None
     filled_url: str = ""          # job.url with its {{NAME}}s filled in (the scheduler does that)
@@ -102,13 +103,14 @@ class FetchContext:
         on cancel are taken care of. The (masked) command and, on failure,
         the last output end up in the failure log."""
         self.job.command = mask(shlex.join(argv))
-        result = await proc.run(argv, on_line=on_line, timeout=self.settings.job_timeout,
-                                stall=self.settings.stall_timeout, cwd=str(self.work_dir))
+        # Live settings: read once, so the limit and its message agree.
+        timeout, stall = self.settings.job_timeout, self.settings.stall_timeout
+        result = await proc.run(argv, on_line=on_line, timeout=timeout, stall=stall, cwd=str(self.work_dir))
         if result.timed_out == "total":
-            raise PermanentError(f"took longer than {self.settings.job_timeout // 60} minutes",
+            raise PermanentError(f"took longer than {max(1, round(timeout / 60))} minutes",
                                  mask(result.tail()), self.job.command)
         if result.timed_out == "stall":
-            raise JobError(f"no progress for {self.settings.stall_timeout}s", mask(result.tail()), self.job.command)
+            raise JobError(f"no progress for {stall}s", mask(result.tail()), self.job.command)
         return result
 
 

@@ -11,8 +11,9 @@ from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
-from telebatch.config import Settings
+from telebatch.config import SLOT_KEYS, Settings, live_specs
 from telebatch.core.errors import JobError, PermanentError
+from telebatch.core.live import KV_PREFIX, LiveSettings, Runtime
 from telebatch.core.models import Item, Lane, Part
 from telebatch.core.scheduler import Scheduler
 from telebatch.db.sqlite import Database
@@ -88,10 +89,19 @@ class Core:
     """One running process. Two of them on one folder = a restart."""
 
     def __init__(self, folder: Path, *, source=None, storage=None, remote=None, **changes):
-        self.settings = replace(SETTINGS, data_dir=folder, **changes)
+        # Wired like App: the environment, live settings stored in kv, and
+        # the Runtime view everything reads.
+        self.env = replace(SETTINGS, data_dir=folder, **changes)
+        self.live = LiveSettings(live_specs(self.env))
+        self.settings = Runtime(self.env, self.live)
         self.db = Database(self.settings.db_path)
         self.sync = SyncEngine(self.db, remote)
         self.store = Store(self.db, self.sync)
+        self.live.attach_store(lambda: self.store.items(KV_PREFIX, strip=True),
+                               lambda key, value: self.store.set(KV_PREFIX + key, value),
+                               lambda key: self.store.unset(KV_PREFIX + key))
+        self.sync.on_merged.append(self.live.reload)
+        self.live.on_change(SLOT_KEYS, lambda _: self.scheduler.wake())
         self.source, self.storage = source or FakeSource(), storage or FakeStorage()
         self.scheduler = Scheduler(self.settings, self.store, Registry([self.source]), self.storage, http=None)
         self.done = []
@@ -102,6 +112,7 @@ class Core:
 
     async def __aenter__(self):
         await self.db.open()
+        await self.live.load()
         await self.sync.start()
         await self.store.replay_rescue()  # as App.start: before anything is resumed
         await self.scheduler.start()

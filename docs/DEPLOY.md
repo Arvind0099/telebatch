@@ -77,7 +77,8 @@ location / {
 1. `/backup` on the old one.
 2. Stop the old bot. Two bots with one token disturb each other.
 3. Start the new one with the same settings and an empty data folder. It restores
-   the pinned backup by itself and, with MongoDB, fetches what is newer.
+   the pinned backup by itself and, with MongoDB, fetches what is newer. Settings
+   changed with `/control` or on the *Settings* page travel with the database.
 
 Merging two libraries: reply to a backup file with `/restore`. It only adds.
 

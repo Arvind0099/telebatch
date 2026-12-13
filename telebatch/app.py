@@ -16,7 +16,8 @@ from pathlib import Path
 
 from telebatch import __version__
 from telebatch.bot.access import Access
-from telebatch.config import Settings
+from telebatch.config import SLOT_KEYS, Settings, live_specs
+from telebatch.core.live import KV_PREFIX, LiveSettings, Runtime
 from telebatch.core.models import Run
 from telebatch.core.scheduler import Scheduler
 from telebatch.core.variables import Variables
@@ -44,7 +45,9 @@ LOOP_NOTE = ""  # why uvloop is not used, set by main()
 class App:
     def __init__(self, settings: Settings, remote=None):
         clock.set_zone(settings.timezone)  # first: every log line uses it
-        self.settings = settings
+        self.env = settings                                   # the environment (frozen)
+        self.live = LiveSettings(live_specs(settings))        # /control and the Settings page
+        self.settings = Runtime(settings, self.live)          # what the code reads: live over env
         # One masker for log lines, job commands, failures and API answers.
         masking.mask.set_secrets(settings.secrets())
         self.logs = LogSystem(settings.data_dir, settings.log_level, masking.mask)
@@ -55,6 +58,14 @@ class App:
         self.sync = SyncEngine(self.db, remote)
         self.store = Store(self.db, self.sync)
         self.access = Access(settings, self.store)
+        # Changed settings are kv rows: MongoDB and the backups carry them.
+        self.live.attach_store(lambda: self.store.items(KV_PREFIX, strip=True),
+                               lambda key, value: self.store.set(KV_PREFIX + key, value),
+                               lambda key: self.store.unset(KV_PREFIX + key))
+        self.sync.on_merged.append(self.live.reload)  # a pull or /restore brought rows in
+        self.live.on_change(SLOT_KEYS, lambda _: self.scheduler and self.scheduler.wake())
+        self.live.on_change("log_level", lambda level: logging.getLogger().setLevel(level))
+        self.live.on_change("timezone", clock.set_zone)
         self.sources = Registry.discover(settings.plugins_dir)
         self.variables = Variables(self.store)
         self.variables.declare(self.sources.declared())
@@ -83,7 +94,6 @@ class App:
         LOG.info("TeleBatch %s starting%s", __version__, " (demo: no Telegram)" if self.settings.demo else "")
         loop = type(asyncio.get_running_loop())
         LOG.info("Event loop: %s.%s%s", loop.__module__, loop.__qualname__, f" ({LOOP_NOTE})" if LOOP_NOTE else "")
-        LOG.info("Times are shown in %s (%s, %s)", clock.name(), clock.label(), clock.offset())
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 LOG.warning("%s is not installed: merging, thumbnails and splitting will not work", tool)
@@ -105,6 +115,10 @@ class App:
         # check it, or restore a fresh disk, then open it.
         remember = await self._prepare_library()
         await self.db.open()
+        await self.live.load()  # before anything reads a limit
+        for note in self.live.overridden(self.env.explicit):
+            LOG.warning(note)
+        LOG.info("Times are shown in %s (%s, %s)", clock.name(), clock.label(), clock.offset())
         for key, value in remember.items():
             await self.store.meta_set(key, value)
         await self.sync.start()

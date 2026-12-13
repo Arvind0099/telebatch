@@ -1,16 +1,29 @@
-"""Every setting, read once from the environment (or a .env file).
+"""Every setting, read once from the environment (or a .env file); for the
+live ones that is only the default.
 
 Nothing else in the project reads os.environ. There are no default
 credentials: a missing secret is an error at start-up, listed together with
 every other problem so you fix them in one go.
+
+Two kinds of setting:
+* env-only: credentials, owner ids, chats, paths, MongoDB, the dashboard's
+  address and password, and the security switches ALLOW_PRIVATE_URLS and
+  TRUST_PROXY (a stolen dashboard session must not weaken them). Read once;
+  they never change while running. Nothing used before the database opens
+  can be live (DB_CHECK_ON_START: the check runs before it opens).
+* live (`TUNABLES` below): limits, timeouts, slots... The environment gives
+  their default; /control and the dashboard's Settings page change them
+  while the bot runs (core/live.py). Code reads them through `app.settings`,
+  which gives the live value, so a read must happen when it is used.
 """
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from telebatch.core.live import Setting
 from telebatch.utils import clock
 
 
@@ -93,6 +106,21 @@ class _Reader:
         ids = self.ids(key, required=required)
         return ids[0] if ids else default
 
+    def live(self, key: str):
+        """A live setting's environment default, checked by its own rules
+        (the same range /control allows), scaled to what the code uses."""
+        spec = _TUNABLE[key]
+        default = getattr(Settings, key)
+        raw = self.text(spec.env)
+        if not raw:
+            return default
+        try:
+            value = spec.parse(raw.upper() if spec.kind == "choice" else raw)
+        except ValueError as e:
+            self.problems.append(f"{spec.env}: {str(e).removeprefix(spec.label + ': ').rstrip('.')} (got {raw!r})")
+            return default
+        return value * spec.scale if spec.kind == "int" else value
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -138,9 +166,14 @@ class Settings:
     public_url: str = ""
     trust_proxy: bool = False
 
+    # Downloads
+    fragment_connections: int = 8  # yt-dlp --concurrent-fragments
+
     log_level: str = "INFO"
     timezone: str = "UTC"  # for what people read; stored times are always UTC
     demo: bool = False
+    # Live settings whose environment variable was set (for the start log)
+    explicit: frozenset[str] = field(default=frozenset(), repr=False)
 
     @property
     def work_dir(self) -> Path:
@@ -182,21 +215,22 @@ class Settings:
             plugins_dir=Path(r.text("PLUGINS_DIR", str(d.plugins_dir))),
             mongo_uri=r.text("MONGO_URI"),
             mongo_db=r.text("MONGO_DB", d.mongo_db),
-            backup_hours=r.number("BACKUP_HOURS", d.backup_hours, 0, 24 * 30),
+            backup_hours=r.live("backup_hours"),
             db_check=r.flag("DB_CHECK_ON_START", d.db_check),
-            heavy_slots=r.number("HEAVY_SLOTS", d.heavy_slots, 1, 32),
-            light_slots=r.number("LIGHT_SLOTS", d.light_slots, 1, 64),
-            upload_slots=r.number("UPLOAD_SLOTS", d.upload_slots, 1, 32),
-            ready_limit=r.number("READY_LIMIT", d.ready_limit, 1, 1000),
-            attempts=r.number("ATTEMPTS", d.attempts, 1, 10),
-            job_timeout=r.number("JOB_TIMEOUT_MINUTES", d.job_timeout // 60, 1, 24 * 60) * 60,
-            stall_timeout=r.number("STALL_TIMEOUT_SECONDS", d.stall_timeout, 10, 3600),
-            max_crashes=r.number("MAX_CRASHES", d.max_crashes, 0, 10),
-            max_file_mb=r.number("MAX_FILE_MB", d.max_file_mb),
-            split_mb=r.number("SPLIT_MB", d.split_mb, 1, 3900),
-            max_batch_items=r.number("MAX_BATCH_ITEMS", d.max_batch_items, 1, 100_000),
-            max_batch_file_mb=r.number("MAX_BATCH_FILE_MB", d.max_batch_file_mb, 1, 50),
-            auto_resume=r.flag("AUTO_RESUME", d.auto_resume),
+            heavy_slots=r.live("heavy_slots"),
+            light_slots=r.live("light_slots"),
+            upload_slots=r.live("upload_slots"),
+            ready_limit=r.live("ready_limit"),
+            fragment_connections=r.live("fragment_connections"),
+            attempts=r.live("attempts"),
+            job_timeout=r.live("job_timeout"),
+            stall_timeout=r.live("stall_timeout"),
+            max_crashes=r.live("max_crashes"),
+            max_file_mb=r.live("max_file_mb"),
+            split_mb=r.live("split_mb"),
+            max_batch_items=r.live("max_batch_items"),
+            max_batch_file_mb=r.live("max_batch_file_mb"),
+            auto_resume=r.live("auto_resume"),
             allow_private_urls=r.flag("ALLOW_PRIVATE_URLS", demo),
             host=r.text("HOST", "127.0.0.1" if demo else d.host),
             port=r.number("PORT", d.port, 0, 65535),
@@ -205,17 +239,88 @@ class Settings:
             secret_key=r.text("SECRET_KEY"),
             public_url=r.text("PUBLIC_URL").rstrip("/"),
             trust_proxy=r.flag("TRUST_PROXY", d.trust_proxy),
-            log_level=r.text("LOG_LEVEL", d.log_level).upper(),
+            log_level=r.live("log_level"),
             timezone=_zone(r),
             demo=demo,
+            explicit=frozenset(t.env for t in TUNABLES if t.env and r.text(t.env)),
         )
-        if settings.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
-            r.problems.append(f"LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR, got {settings.log_level!r}")
         if settings.admin_password and not demo and len(settings.admin_password) < 8:
             r.problems.append("ADMIN_PASSWORD must be at least 8 characters")
         if r.problems:
             raise ConfigError(r.problems)
         return settings
+
+
+# ── live settings ───────────────────────────────────────────────────
+# One line per tunable: the dashboard's Settings page, /control, the
+# environment variable's range and the API all come from here. The key is
+# the Settings field; `default` is filled from the environment at start.
+# Add one: a field on Settings, a Setting(...) here, read it where it is
+# used as app.settings.<key> (ctx.settings.<key> in a source).
+TUNABLES: tuple[Setting, ...] = (
+    # Speed
+    Setting("heavy_slots", "Big downloads at once", "Speed", "int", None, lo=1, hi=32,
+            short="Big downloads", env="HEAVY_SLOTS",
+            help="Videos and other heavy sources running together. Each needs memory and bandwidth."),
+    Setting("light_slots", "Small downloads at once", "Speed", "int", None, lo=1, hi=64,
+            short="Small downloads", env="LIGHT_SLOTS", help="Documents and other quick files running together."),
+    Setting("upload_slots", "Uploads at once", "Speed", "int", None, lo=1, hi=32,
+            short="Uploads", env="UPLOAD_SLOTS", help="Files sent to the storage chat together."),
+    Setting("ready_limit", "Finished files waiting", "Speed", "int", None, lo=1, hi=1000, step=5,
+            short="Waiting files", env="READY_LIMIT",
+            help="New downloads wait while this many finished files wait for an upload (disk space)."),
+    Setting("fragment_connections", "Pieces per video at once", "Speed", "int", None, lo=1, hi=32,
+            short="Pieces at once", env="FRAGMENT_CONNECTIONS",
+            help="Parts of one streamed (HLS/DASH) video yt-dlp fetches together. Applies to the next download."),
+    # Reliability
+    Setting("attempts", "Tries per file", "Reliability", "int", None, lo=1, hi=10,
+            short="Tries", env="ATTEMPTS", help="Runs of a download before it counts as failed (passing errors only)."),
+    Setting("job_timeout", "Time limit per file", "Reliability", "int", None, lo=1, hi=24 * 60, step=15,
+            unit="min", scale=60, short="Time limit", env="JOB_TIMEOUT_MINUTES",
+            help="One run of one download may take this long. Applies to the next run."),
+    Setting("stall_timeout", "Stuck for", "Reliability", "int", None, lo=10, hi=3600, step=30,
+            unit="s", short="Stuck for", env="STALL_TIMEOUT_SECONDS",
+            help="A download that shows no progress this long is stopped."),
+    Setting("max_crashes", "Crashes a file may cause", "Reliability", "int", None, lo=0, hi=10,
+            short="Crashes", env="MAX_CRASHES",
+            help="A file that was running when the bot died this many times more is failed, not resumed."),
+    Setting("auto_resume", "Resume after a restart", "Reliability", "bool", None,
+            short="Auto resume", env="AUTO_RESUME", help="Continue a stopped queue when the bot starts again."),
+    # Limits
+    Setting("max_file_mb", "Largest download", "Limits", "int", None, lo=0, hi=1_000_000, step=100,
+            unit="MB", zero="no limit", short="Largest file", env="MAX_FILE_MB",
+            help="Downloads bigger than this fail early. 0 means no limit."),
+    Setting("split_mb", "Split uploads above", "Limits", "int", None, lo=1, hi=3900, step=100,
+            unit="MB", short="Split above", env="SPLIT_MB",
+            help="Bigger files are uploaded in parts. Telegram's limit is 2000 MB (4000 MB with Premium)."),
+    Setting("max_batch_items", "Links per batch", "Limits", "int", None, lo=1, hi=100_000, step=500,
+            short="Links per batch", env="MAX_BATCH_ITEMS", help="A longer list is refused."),
+    Setting("max_batch_file_mb", "Batch file size", "Limits", "int", None, lo=1, hi=50, unit="MB",
+            short="Batch file", env="MAX_BATCH_FILE_MB", help="Bigger .txt/.json/.csv lists are refused."),
+    # Maintenance
+    Setting("backup_hours", "Backup every", "Maintenance", "int", None, lo=0, hi=24 * 30, step=6,
+            unit="h", zero="off", short="Backup every", env="BACKUP_HOURS",
+            help="The database is sent to the backup chat this often. 0 turns it off."),
+    Setting("log_level", "Log detail", "Maintenance", "choice", None,
+            choices=("DEBUG", "INFO", "WARNING", "ERROR"), short="Log detail", env="LOG_LEVEL",
+            help="DEBUG shows every step, ERROR only failures. Applies at once."),
+    Setting("timezone", "Time zone", "Maintenance", "text", None, hi=64, short="Time zone", env="TIMEZONE",
+            check=lambda name: clock.resolve(name)[0],
+            help="For times in logs, messages and the dashboard: a name like Asia/Kolkata or Europe/Berlin."),
+)
+_TUNABLE = {t.key: t for t in TUNABLES}
+# The four that size the scheduler: a change wakes its dispatcher.
+SLOT_KEYS = ("heavy_slots", "light_slots", "upload_slots", "ready_limit")
+# Pyrogram fixes its parallel transfers when the client starts: the most
+# uploads /control may allow, so raising upload_slots needs no restart.
+UPLOAD_SLOTS_MAX: int = _TUNABLE["upload_slots"].hi
+
+
+def live_specs(env: Settings) -> list[Setting]:
+    """The live settings with the environment's values as defaults (in the
+    unit they are shown in: job_timeout in minutes)."""
+    return [replace(t, default=getattr(env, t.key) // t.scale if t.kind == "int" else getattr(env, t.key))
+            for t in TUNABLES]
 
 
 def _zone(r: _Reader) -> str:

@@ -6,12 +6,14 @@ from collections import Counter
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
+from unittest import mock
 
 from telebatch.app import App
-from telebatch.bot import handlers, router, views
+from telebatch.bot import control, handlers, router, views
 from telebatch.bot.access import Access, Level
 from telebatch.bot.reporter import Reporter
 from telebatch.core.batchfile import parse_batch
+from telebatch.core.live import Runtime
 from telebatch.core.models import Job, Lane, Outcome, Run, State
 from telebatch.core.variables import Variables
 from telebatch.db.sqlite import STARTING, NotReady
@@ -109,7 +111,8 @@ class BotTest(CoreTest):
         await self.c.__aenter__()
         client = Client()
         app = SimpleNamespace(
-            settings=replace(self.c.settings, owner_ids=(OWNER,), sudo_ids=(SUDO,)), store=self.c.store,
+            settings=Runtime(replace(self.c.env, owner_ids=(OWNER,), sudo_ids=(SUDO,)), self.c.live), live=self.c.live,
+            store=self.c.store,
             scheduler=self.c.scheduler, sync=self.c.sync, client=client, pending=TTLCache(60), last_query=TTLCache(60), deliveries={})
         app.access = Access(app.settings, self.c.store)
         app.variables = self.c.scheduler.variables = Variables(self.c.store)
@@ -157,6 +160,77 @@ class BotTest(CoreTest):
         self.assertIn("/backup", (await self.say("/help", OWNER)).text)
         self.assertEqual((await self.press("set:quality:360", user=STRANGER)).alerts[0][1], True)
         self.assertIn("&lt;b&gt;", (await self.say("/start", USER)).text)
+
+    async def test_control_panel(self):
+        live = self.app.live
+        self.assertIsNone(await self.say("/control", SUDO), "owners only, and invisible to others")
+        self.assertNotIn("/control", (await self.say("/help", SUDO)).text)
+        panel = await self.say("/control", OWNER)
+        self.assertIn("<b>Speed</b>", panel.text)
+        self.assertTrue(all(d.startswith("ctl:") and len(d.encode()) <= 64 for d in panel.buttons()))
+        self.assertIn("ctl:g:Speed", panel.buttons())
+
+        query = await self.press("ctl:g:Speed", panel, OWNER)
+        self.assertIn("ctl:up:heavy_slots", panel.buttons())
+        query = await self.press("ctl:up:heavy_slots", panel, OWNER)
+        self.assertEqual((live.get("heavy_slots"), self.app.settings.heavy_slots), (3, 3))
+        self.assertEqual(query.alerts[-1], ("Big downloads: 3", False))
+        self.assertIn("Big downloads at once</b>: 3 ✏️", panel.text)
+        self.assertIn("ctl:rs:heavy_slots", panel.buttons())
+        self.assertEqual(await self.c.store.get("setting:heavy_slots"), 3)
+
+        denied = await self.press("ctl:up:heavy_slots", panel, SUDO)
+        self.assertEqual((denied.alerts[-1][1], live.get("heavy_slots")), (True, 3))
+        await live.set("heavy_slots", 32)
+        top = await self.press("ctl:up:heavy_slots", panel, OWNER)
+        self.assertEqual(top.alerts[-1], ("That is the highest value.", True))
+        await self.press("ctl:rs:heavy_slots", panel, OWNER)
+        self.assertFalse(live.is_changed("heavy_slots"))
+        await self.press("ctl:nx:auto_resume", panel, OWNER)
+        self.assertFalse(self.app.settings.auto_resume)
+        for stale in ("ctl:up:gone_setting", "ctl:g:Nowhere", "ctl:zz:heavy_slots", "ctl"):
+            self.assertEqual((await self.press(stale, panel, OWNER)).alerts[-1], (control.STALE, True), stale)
+        self.assertIn("/control timezone", (await self.press("ctl:ed:timezone", panel, OWNER)).alerts[-1][0])
+        self.assertIn("(1–32)", (await self.press("ctl:i:heavy_slots", panel, OWNER)).alerts[-1][0])
+        self.assertIn("(0–1000000 MB, 0 = no limit)", (await self.press("ctl:i:max_file_mb", panel, OWNER)).alerts[-1][0])
+        self.assertEqual(live.changed(), ["auto_resume"], "looking changes nothing")
+        await self.press("ctl:close", panel, OWNER)
+        self.assertIn(panel, self.client.deleted)
+
+    async def test_control_typed(self):
+        live = self.app.live
+        self.assertIn("allowed range is 1 to 32", (await self.say("/control heavy_slots 99", OWNER)).text)
+        self.assertEqual((await self.say("/control HEAVY_SLOTS 4", OWNER)).text, "✅ <b>Big downloads at once</b>: 2 → 4")
+        self.assertEqual(self.app.settings.heavy_slots, 4)
+        self.assertIn("Range: 1 to 32", (await self.say("/control heavy_slots", OWNER)).text)
+        self.assertIn("back to the default: 2", (await self.say("/control heavy_slots default", OWNER)).text)
+        self.assertIn("no limit", (await self.say("/control max_file_mb off", OWNER)).text)
+        self.assertEqual(live.get("max_file_mb"), 0)
+        self.assertEqual((await self.say("/control job_timeout 45", OWNER)).text,
+                         "✅ <b>Time limit per file</b>: 0 min → 45 min")
+        self.assertEqual(self.app.settings.job_timeout, 45 * 60)
+        self.assertIn("Unknown setting", (await self.say("/control nope 1", OWNER)).text)
+        self.assertEqual((await self.say("/control log_level debug", OWNER)).text, "✅ <b>Log detail</b>: INFO → DEBUG")
+        self.assertIn("choose one of", (await self.say("/control log_level loud", OWNER)).text)
+        self.assertIn("back to the default: INFO", (await self.say("/control log_level reset", OWNER)).text)
+        self.assertEqual((await self.say("/control attempts\n3", OWNER)).text, "✅ <b>Tries per file</b>: 2 → 3")
+        await self.say("/control attempts default", OWNER)
+        self.assertIn("tz database name", (await self.say("/control timezone IST", OWNER)).text)
+        self.assertIsNone(await self.say("/control heavy_slots 5", SUDO))
+        self.assertEqual(self.app.settings.heavy_slots, 2)
+
+        async def down(*_):
+            raise ConnectionError("disk gone")
+        with mock.patch.object(self.c.store, "set", down), self.assertLogs("telebatch.bot", "ERROR"):
+            self.assertIn("Not saved", (await self.say("/control attempts 3", OWNER)).text)
+        self.assertFalse(live.is_changed("attempts"))
+
+    async def test_upload_transmissions_allow_the_highest_setting(self):
+        from telebatch.bot.client import make_client
+        from telebatch.config import UPLOAD_SLOTS_MAX
+        client = make_client(replace(self.c.env, api_id=1, api_hash="x" * 32, bot_token="1:x"))
+        self.assertEqual(client.max_concurrent_transmissions, UPLOAD_SLOTS_MAX)
+        self.assertEqual(UPLOAD_SLOTS_MAX, self.app.live.spec("upload_slots").hi)
 
     async def test_allow_and_deny(self):
         self.assertIn("may use", (await self.say("/allow 77 Bob", SUDO)).text)

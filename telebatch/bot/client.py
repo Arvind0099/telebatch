@@ -4,8 +4,9 @@ from __future__ import annotations
 import logging
 from html import escape
 
-from telebatch.bot import handlers, router
+from telebatch.bot import control, handlers, router  # noqa: F401 - importing registers their commands
 from telebatch.bot.access import Level
+from telebatch.config import UPLOAD_SLOTS_MAX
 
 LOG = logging.getLogger("telebatch.bot")
 
@@ -17,7 +18,9 @@ def make_client(settings):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     return Client("telebatch", api_id=settings.api_id, api_hash=settings.api_hash, bot_token=settings.bot_token,
                   workdir=str(settings.data_dir), parse_mode=ParseMode.HTML, sleep_threshold=30, workers=8,
-                  max_concurrent_transmissions=max(1, settings.upload_slots))
+                  # Fixed for the client's life: the highest upload_slots allows, so
+                  # /control can raise uploads without a restart.
+                  max_concurrent_transmissions=UPLOAD_SLOTS_MAX)
 
 
 def register(app) -> None:

@@ -5,11 +5,12 @@ One process, one event loop, small modules with one job each.
 ```
 telebatch/
   __main__.py      run | demo | check
-  config.py        every setting, validated once
+  config.py        every setting, validated once; TUNABLES = the live ones
   app.py           wires everything, start and clean stop
   log.py           logging on its own thread, masked, with a memory ring for the dashboard
   core/
     models.py      Job, Run (a submitted batch), Progress, Outcome
+    live.py        live settings: Setting, LiveSettings (registry + store), Runtime (what code reads)
     scheduler.py   decides what runs; every job ends exactly once
     batchfile.py   parsing, pure functions
     variables.py   {{NAME}} in links, headers for listed domains, values never shown
@@ -22,7 +23,7 @@ telebatch/
     store.py       everything the bot may ask of the database
     sync.py        SQLite ⇄ MongoDB
     remote.py      MongoDB, and a fake one for tests
-  bot/             commands, buttons, the live card
+  bot/             commands, buttons, the live card, /control
   web/             dashboard: server, API, static files
   utils/           processes, network guard, caches, masking, text, clock (TIMEZONE)
 ```
@@ -41,6 +42,31 @@ telebatch/
 6. After the upload the job is closed *first* and then recorded: file, batch entry,
    event and removal from the queue in one transaction.
 
+## Settings: environment and live
+
+`App.env` is the frozen `Settings` from the environment. `App.live` is the registry
+of live settings (`config.TUNABLES`, one `Setting` per line) holding only what was
+changed, stored as kv rows `setting:<key>`. `App.settings` is a `Runtime` view over
+both: a changed live setting gives its value (scaled, `job_timeout` in seconds),
+everything else the environment's. Scheduler, sources (`ctx.settings`), storage and
+handlers all read `app.settings.X` at the moment they use it, so they need no code
+to follow a change.
+
+```
+/control (bot/control.py), Settings page (PATCH /api/settings)
+    → LiveSettings.set → parse → kv row (outbox → MongoDB) → memory → on_change callbacks
+sync pull that merged kv rows, /restore → SyncEngine.after_merge → LiveSettings.reload
+```
+
+`web=False` on a `Setting` keeps it off the dashboard (the API answers 404 for it):
+for anything a stolen dashboard session must not reach.
+
+Callbacks do what reading on use can't: the slot keys wake the dispatcher (a raise
+starts work at once; nothing running is stopped by a lowering), `log_level` sets
+the root logger, `timezone` the clock. The live settings are loaded right after the
+database opens, before the scheduler exists; a pull that brings settings applies
+them before `sync.ready`.
+
 ## Rules worth keeping
 
 | Rule | Why |
@@ -56,6 +82,10 @@ telebatch/
 | No aggregate query over big tables while serving a request | lists read `batch_stats` |
 | Deleting is marking (`deleted = 1`) | an absent row says nothing; a marked one can be merged |
 | Times are stored as Unix seconds and turned into text only on the way out, in `TIMEZONE` (`utils/clock.py`; `core.js` in the browser) | one clock for logs, dashboard and messages; old rows never need converting, and nothing is converted twice |
+| Read a live setting when you use it (`app.settings.X`, `ctx.settings.X`); never copy it into a constant, a default argument or an attribute set in `__init__` | a copy freezes it: `/control` would show one value and the code use another |
+| Where one decision reads a live value twice (a retry loop and its "last try" check), read it once into a local | a change half-way would mix two values in one decision |
+| A setting is checked, then stored, then used; a failed store changes nothing | what the panel shows as saved is what survives a restart |
+| Reset writes a tombstone, never a DELETE | in a newer-wins merge an absent row says nothing; an older copy would come back |
 | Per-day numbers count days of the zone (`clock.day_start`), never `ts // 86400` or `date(ts, 'unixepoch')` | those are UTC days: one evening would be split over two bars |
 | Nothing connects to the database before `open()`; files are checked, restored or repaired only before it | a connection creates the file, and an early one stops the backup from being restored onto a fresh disk. An open file can't be replaced safely |
 | A downloaded backup or a damaged file is checked and salvaged, never used as it is, and never stops the start | one damaged pinned backup would crash every fresh deploy, again and again |

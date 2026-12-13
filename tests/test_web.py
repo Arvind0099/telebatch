@@ -4,13 +4,16 @@ import gzip
 import json
 import logging
 import re
+import sqlite3
 from dataclasses import replace
+from unittest import mock
 
 import aiohttp
 from aiohttp import web
 
 from telebatch.app import App
-from telebatch.config import Settings
+from telebatch.config import Settings, live_specs
+from telebatch.core.live import KV_PREFIX, LiveSettings, Setting
 from telebatch.db.sqlite import STARTING, NotReady
 from telebatch.utils import clock
 from telebatch.web.security import ATTEMPTS, Sessions, same
@@ -103,7 +106,7 @@ class WebTest(CoreTest):
         for bad in (None, "", ".", "abc", f"{int(expiry) + 1}.{signature}", f"1.{sessions._sign(1)}", f"{expiry}.",
                     "٣.x", f"{expiry}.é"):
             self.assertFalse(sessions.valid(bad), bad)
-        self.assertFalse(Sessions(replace(self.app.settings, admin_password="another one")).valid(good))
+        self.assertFalse(Sessions(replace(self.app.env, admin_password="another one")).valid(good))
         self.assertTrue(same("a", "a"))
         self.assertFalse(same("", "") or same("x", "") or same("a", "b"))
 
@@ -120,7 +123,7 @@ class WebTest(CoreTest):
         await self.boot(auto_resume=False)
         self.app.web.sessions  # exists
         await self.shutdown()
-        settings = replace(self.app.settings, admin_password="")
+        settings = replace(self.app.env, admin_password="")
         self.app = App(settings)
         await self.app.start()
         self.base = f"http://127.0.0.1:{self.app.web.port}"
@@ -351,6 +354,105 @@ class WebTest(CoreTest):
         await self.app.variables.put(42, "MINE", value="mine-value-1234")
         await self.call("DELETE", "/api/users/42")
         self.assertEqual(self.app.variables.count(42), 0)
+
+    # ── live settings ───────────────────────────────────────────────
+    async def test_settings_page_changes_live_values(self):
+        await self.call("GET", "/settings", status=302)
+        await self.login()
+        self.assertIn('href="/settings"', await self.call("GET", "/settings"))
+        async with self.http.get(self.base + "/static/js/settings.js") as r:
+            self.assertEqual(r.status, 200)
+        listed = (await self.call("GET", "/api/settings"))["settings"]
+        keys = {s["key"] for s in listed}
+        self.assertTrue({"heavy_slots", "upload_slots", "job_timeout", "fragment_connections", "log_level", "timezone"} <= keys)
+        for env_only in ("allow_private_urls", "trust_proxy", "admin_password", "secret_key", "sudo_ids", "owner_ids",
+                         "storage_chat", "mongo_uri", "port", "data_dir", "db_check"):
+            self.assertNotIn(env_only, keys)
+            r = await self.call("PATCH", "/api/settings", {"key": env_only, "value": 1}, status=404)
+            self.assertEqual(r["error"], "Unknown setting.")
+        heavy = next(s for s in listed if s["key"] == "heavy_slots")
+        self.assertEqual((heavy["value"], heavy["changed"], heavy["env"], heavy["lo"], heavy["hi"], heavy["group"]),
+                         (2, False, "HEAVY_SLOTS", 1, 32, "Speed"))
+
+        r = await self.call("PATCH", "/api/settings", {"key": "heavy_slots", "value": 3.0})  # JSON numbers may be 3.0
+        self.assertEqual((r["setting"]["value"], r["setting"]["changed"], r["changed"]), (3, True, 1))
+        self.assertEqual((self.app.settings.heavy_slots, self.app.scheduler.slots()["heavy"]["limit"]), (3, 3))
+        for value, message in ((99, "allowed range is 1 to 32"), (True, "whole number"), (1.5, "whole number"),
+                               ("two", "whole number"), ([3], "whole number")):
+            r = await self.call("PATCH", "/api/settings", {"key": "heavy_slots", "value": value}, status=400)
+            self.assertIn(message, r["error"])
+        self.assertEqual((await self.call("PATCH", "/api/settings", {"key": "heavy_slots"}, status=400))["error"],
+                         "No value given.")
+        for key in ("nope", ["heavy_slots"], None):
+            await self.call("PATCH", "/api/settings", {"key": key, "value": 1}, status=404)
+        await self.call("PATCH", "/api/settings", {"key": "heavy_slots", "value": 4}, header=False, status=403)
+        self.assertEqual(self.app.settings.heavy_slots, 3, "nothing refused was applied")
+        await self.call("PATCH", "/api/settings", {"key": "job_timeout", "value": "45"})
+        self.assertEqual(self.app.settings.job_timeout, 45 * 60, "minutes on the page, seconds in the code")
+
+        system = await self.call("GET", "/api/system")
+        self.assertEqual((system["settings"]["heavy_slots"], sorted(system["changed"])), (3, ["heavy_slots", "job_timeout"]))
+        self.assertEqual((system["shown"]["backup_hours"], system["shown"]["job_timeout"]), ("24 h", "45 min"))
+
+        # Stored: a restart keeps it, and "Back to default" is a tombstone.
+        await self.shutdown()
+        await self.boot()
+        await self.login()
+        self.assertEqual(self.app.settings.heavy_slots, 3)
+        r = await self.call("PATCH", "/api/settings", {"key": "heavy_slots", "reset": True})
+        self.assertEqual((r["setting"]["value"], r["setting"]["changed"], r["changed"]), (2, False, 1))
+        row = await self.app.db.row("SELECT deleted FROM kv WHERE id = ?", (KV_PREFIX + "heavy_slots",))
+        self.assertEqual(row["deleted"], 1)
+
+        # The database does not answer: refused, and nothing changed.
+        with mock.patch.object(self.app.store, "set", mock.AsyncMock(side_effect=sqlite3.OperationalError("disk I/O"))):
+            r = await self.call("PATCH", "/api/settings", {"key": "attempts", "value": 3}, status=503)
+        self.assertIn("Not saved", r["error"])
+        self.assertNotIn("disk", r["error"])
+        self.assertFalse(self.app.live.is_changed("attempts"))
+        self.assertEqual(self.app.settings.attempts, 1)
+
+    async def test_live_log_level_and_zone(self):
+        self.addCleanup(clock.set_zone, "UTC")
+        await self.login()
+        root = logging.getLogger()
+        self.assertEqual(root.level, logging.WARNING)
+        await self.call("PATCH", "/api/settings", {"key": "log_level", "value": "DEBUG"})
+        self.assertEqual(root.level, logging.DEBUG)
+        await self.call("PATCH", "/api/settings", {"key": "log_level", "value": "debug"}, status=400)
+        await self.call("PATCH", "/api/settings", {"key": "log_level", "reset": True})
+        self.assertEqual(root.level, logging.WARNING)
+
+        r = await self.call("PATCH", "/api/settings", {"key": "timezone", "value": " Asia/Kolkata "})
+        self.assertEqual((r["setting"]["value"], r["clock"]["zone"], r["clock"]["label"]), ("Asia/Kolkata", "Asia/Kolkata", "IST"))
+        self.assertIn('<meta name="tz" content="Asia/Kolkata" data-label="IST">', await self.call("GET", "/queue"))
+        self.assertIn("unknown time zone", (await self.call("PATCH", "/api/settings", {"key": "timezone", "value": "IST"},
+                                                            status=400))["error"])
+        self.assertEqual(clock.name(), "Asia/Kolkata")
+        await self.shutdown()
+        clock.set_zone("UTC")
+        await self.boot()
+        self.assertEqual(clock.name(), "Asia/Kolkata", "a stored zone applies at the start")
+        await self.login()
+        await self.call("PATCH", "/api/settings", {"key": "timezone", "reset": True})
+        self.assertEqual(clock.name(), "UTC")
+
+    async def test_bot_only_settings_stay_off_the_dashboard(self):
+        await self.login()
+        hidden = Setting("helpers", "Helpers", "Access", "ids", [], web=False)
+        live = LiveSettings([*live_specs(self.app.env), hidden])
+        live.attach_store(lambda: self.app.store.items(KV_PREFIX, strip=True),
+                          lambda key, value: self.app.store.set(KV_PREFIX + key, value),
+                          lambda key: self.app.store.unset(KV_PREFIX + key))
+        await live.set("helpers", "5 6")
+        self.app.live = live
+        self.assertNotIn("helpers", [s["key"] for s in (await self.call("GET", "/api/settings"))["settings"]])
+        for change in ({"key": "helpers", "value": "7"}, {"key": "helpers", "reset": True}):
+            self.assertEqual((await self.call("PATCH", "/api/settings", change, status=404))["error"], "Unknown setting.")
+        self.assertEqual(live.get("helpers"), [5, 6])
+        system = await self.call("GET", "/api/system")
+        self.assertNotIn("helpers", system["shown"])
+        self.assertNotIn("helpers", system["changed"])
 
     async def test_odd_input(self):
         await self.login()

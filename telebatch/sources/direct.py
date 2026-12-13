@@ -16,6 +16,7 @@ from telebatch.utils.aio import in_thread
 from telebatch.utils.net import BlockedURL, check_url
 
 CHUNK = 256 * 1024
+MB = 1024 * 1024
 MAX_REDIRECTS = 8
 RESUMES = 5
 _PERMANENT_STATUS = {400, 401, 403, 404, 405, 410, 451}
@@ -38,7 +39,7 @@ class DirectSource(Source):
         ctx.progress.start("Downloading")
         ctx.job.command = ""
         part = ctx.work_dir / "download.part"
-        limit = ctx.settings.max_file_mb * 1024 * 1024
+        limit = ctx.settings.max_file_mb * MB  # live: read once for this file
         suffix, validator = "", {}  # validator: the ETag of what we have so far
         for attempt in range(RESUMES + 1):
             have = part.stat().st_size if part.exists() else 0
@@ -87,7 +88,7 @@ class DirectSource(Source):
             length = response.content_length or 0
             total = start + length if length else 0
             if limit and total > limit:
-                raise PermanentError(f"larger than the limit of {ctx.settings.max_file_mb} MB")
+                raise PermanentError(f"larger than the limit of {limit // MB} MB")
             done = start
             # Plain file writes in 256 KB steps, moved off the event loop.
             handle = await in_thread(open, part, "ab" if resumed else "wb")
@@ -96,7 +97,7 @@ class DirectSource(Source):
                     await in_thread(handle.write, chunk)
                     done += len(chunk)
                     if limit and done > limit:
-                        raise PermanentError(f"larger than the limit of {ctx.settings.max_file_mb} MB")
+                        raise PermanentError(f"larger than the limit of {limit // MB} MB")
                     ctx.progress.update(done, total)
             finally:
                 await in_thread(handle.close)

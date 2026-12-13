@@ -17,6 +17,7 @@ import asyncio
 import logging
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable
 
 from telebatch.db.remote import Remote
 from telebatch.db.schema import LIBRARY, SYNCED
@@ -70,6 +71,9 @@ class SyncEngine:
         self.last_push = 0.0
         self.last_pull = 0.0
         self.last_error = ""
+        # Called after foreign rows came in (a pull that brought kv rows, a
+        # /restore), so memory that mirrors the database can catch up.
+        self.on_merged: list[Callable[[], Awaitable[object]]] = []
 
     @property
     def enabled(self) -> bool:
@@ -178,7 +182,13 @@ class SyncEngine:
             since = 0.0 if table == "queue" else max(0.0, since - OVERLAP_SECONDS)
             counts[table] = 0
             async for rows in self.remote.pull(table, since, PULL_CHUNK):
-                counts[table] += await self.db.write(lambda c, rows=rows, t=table: merge_rows(c, t, rows))
+                merged = await self.db.write(lambda c, rows=rows, t=table: merge_rows(c, t, rows))
+                counts[table] += merged
+                if merged and table == "kv":
+                    # At once, before `ready` (the first pull's settings apply
+                    # before work starts) and before a later table can fail:
+                    # a retried pull finds these rows merged and counts 0.
+                    await self.after_merge()
             await self.db.write(lambda c, m=mark: c.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 (m, str(started))) and None)
@@ -186,6 +196,14 @@ class SyncEngine:
         LOG.info("Pulled from remote in %.1fs: %s", self.last_pull - started,
                  ", ".join(f"{n} {t}" for t, n in counts.items() if n) or "nothing new")
         return counts
+
+    async def after_merge(self) -> None:
+        """Tell everyone who mirrors database rows in memory. Never raises."""
+        for callback in list(self.on_merged):
+            try:
+                await callback()
+            except Exception:
+                LOG.exception("After-merge callback %r failed", callback)
 
     async def status(self) -> dict:
         pending = await self.db.value("SELECT COUNT(*) FROM outbox", default=0)

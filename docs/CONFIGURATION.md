@@ -8,6 +8,47 @@ Tokens and keys that downloads need (a CDN token, an `Authorization` value) are 
 settings: they are variables, saved while the bot runs and bound to their domains.
 See [VARIABLES.md](VARIABLES.md).
 
+## Live and env-only settings
+
+Settings marked **live** below can be changed while the bot runs, without a
+restart: with `/control` in Telegram (owners) or on the dashboard's *Settings*
+page. The environment variable is then only the **default**:
+
+* A change is checked (same ranges as the environment), stored in the database
+  (kv row `setting:<key>`), and used from the next decision on. It reaches
+  MongoDB and the Telegram backups with the rest of the database, so it survives
+  a restart, a new server and `/restore`.
+* *Back to default* (`/control <key> default`, or the ↩ button) removes the
+  change; the environment's value applies again.
+* While a change is stored, editing the environment variable has no effect. The
+  start-up log says so: `HEAVY_SLOTS=2 from the environment is overridden by 4 …`.
+* What is running is never interrupted: fewer slots let the running files
+  finish and hold back new ones; a new time limit applies to the next download.
+
+Everything else is **env-only**: Telegram credentials, owner and sudo ids, the
+chats, folders, MongoDB, the dashboard's address, password and secret,
+`TRUST_PROXY` and `ALLOW_PRIVATE_URLS`. They are read once at start; changing
+them at runtime would mean a new Telegram session, a new database or a new
+security boundary, and none of them is ever shown on the dashboard.
+`DB_CHECK_ON_START` is env-only too: it is used before the database (where live
+values are kept) is opened.
+
+Why not simply edit the environment? On Heroku, Render and most hosts a changed
+variable restarts the bot, and a restart stops every running download (the queue
+continues afterwards, but those files start over).
+
+`/control` without arguments shows the panel: one button per group, then ➖ value ➕
+for numbers, one button that switches on/off or cycles a choice, and ↩ for each
+changed setting. `/control <key>` explains one setting; `/control <key> <value>`
+sets it (`off` for a 0 that means off, a choice in any case); `/control <key> default`
+resets it. The key may be written as the environment variable too
+(`/control HEAVY_SLOTS 3`). Only owners see the command.
+
+The dashboard's *Settings* page shows the same settings, one tile per group: −/+
+and a number field, switches and menus. Each change is saved on its own and the
+page shows what the server answered; a refused value shows why and is not kept.
+The *System* page lists the main values in use and marks the changed ones.
+
 ## Required
 
 | Name | Meaning |
@@ -32,28 +73,32 @@ See [VARIABLES.md](VARIABLES.md).
 | `MONGO_URI` | – | turns on the MongoDB copy |
 | `MONGO_DB` | `telebatch` | database name there |
 | `BACKUP_CHAT` | `STORAGE_CHAT` | where backups go. The newest one is pinned; that is how a fresh server finds it |
-| `BACKUP_HOURS` | `24` | 0 turns automatic backups off |
+| `BACKUP_HOURS` | `24` | **live** · 0 turns automatic backups off |
 | `DB_CHECK_ON_START` | `true` | check the library file at every start (`PRAGMA quick_check`, a few seconds per GB) and repair it if it is damaged; the damaged file is kept beside it |
 | `PLUGINS_DIR` | `plugins` | your own sources |
 
 ## Pipeline
 
-| Name | Default | Meaning |
-|---|---|---|
-| `HEAVY_SLOTS` | 2 | videos and other big files at the same time |
-| `LIGHT_SLOTS` | 4 | documents at the same time |
-| `UPLOAD_SLOTS` | 3 | uploads at the same time |
-| `READY_LIMIT` | 20 | downloaded files that may wait for an upload; above it downloads pause |
-| `ATTEMPTS` | 2 | tries per file; permanent errors (404, private, …) are never retried |
-| `JOB_TIMEOUT_MINUTES` | 180 | longest time for one download |
-| `STALL_TIMEOUT_SECONDS` | 300 | give up when nothing moves for this long |
-| `MAX_CRASHES` | 2 | a file that was running through more hard crashes is given up on |
-| `MAX_FILE_MB` | 0 | size limit per file, 0 = none |
-| `SPLIT_MB` | 1900 | files above this are split. Raise it (to 3900) only for a premium account |
-| `MAX_BATCH_ITEMS` | 5000 | links per batch |
-| `MAX_BATCH_FILE_MB` | 4 | size of a batch file |
-| `AUTO_RESUME` | true | continue by itself after a restart; otherwise `/resume` |
-| `ALLOW_PRIVATE_URLS` | false | allow links into private networks. Only if you trust every user |
+All **live** except `ALLOW_PRIVATE_URLS`. The range is what both the environment
+and `/control` accept.
+
+| Name | Default | Range | Meaning |
+|---|---|---|---|
+| `HEAVY_SLOTS` | 2 | 1–32 | videos and other big files at the same time |
+| `LIGHT_SLOTS` | 4 | 1–64 | documents at the same time |
+| `UPLOAD_SLOTS` | 3 | 1–32 | uploads at the same time |
+| `READY_LIMIT` | 20 | 1–1000 | downloaded files that may wait for an upload; above it downloads pause |
+| `FRAGMENT_CONNECTIONS` | 8 | 1–32 | pieces of one streamed (HLS/DASH) video yt-dlp fetches at once (`--concurrent-fragments`). Lower it if a site throttles or the server is short of memory |
+| `ATTEMPTS` | 2 | 1–10 | tries per file; permanent errors (404, private, …) are never retried |
+| `JOB_TIMEOUT_MINUTES` | 180 | 1–1440 | longest time for one download |
+| `STALL_TIMEOUT_SECONDS` | 300 | 10–3600 | give up when nothing moves for this long |
+| `MAX_CRASHES` | 2 | 0–10 | a file that was running through more hard crashes is given up on |
+| `MAX_FILE_MB` | 0 | 0–1000000 | size limit per file, 0 = none |
+| `SPLIT_MB` | 1900 | 1–3900 | files above this are split. Raise it (to 3900) only for a premium account |
+| `MAX_BATCH_ITEMS` | 5000 | 1–100000 | links per batch |
+| `MAX_BATCH_FILE_MB` | 4 | 1–50 | size of a batch file |
+| `AUTO_RESUME` | true | | continue by itself after a restart; otherwise `/resume` |
+| `ALLOW_PRIVATE_URLS` | false | | env-only · allow links into private networks. Only if you trust every user |
 
 ## Dashboard
 
@@ -70,8 +115,8 @@ See [VARIABLES.md](VARIABLES.md).
 
 | Name | Default | Meaning |
 |---|---|---|
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `TIMEZONE` | `TZ`, else `UTC` | the zone of every time people read: log lines, the dashboard, bot messages, file names. A tz database name such as `Asia/Kolkata`, `Europe/Berlin`, `America/New_York`; abbreviations like `IST` are refused (ambiguous). Stored times stay UTC, so changing it changes no data |
+| `LOG_LEVEL` | `INFO` | **live** · `DEBUG`, `INFO`, `WARNING`, `ERROR`. The environment's level applies until the database is open |
+| `TIMEZONE` | `TZ`, else `UTC` | **live** · the zone of every time people read: log lines, the dashboard, bot messages, file names. A tz database name such as `Asia/Kolkata`, `Europe/Berlin`, `America/New_York`; abbreviations like `IST` are refused (ambiguous). Stored times stay UTC, so changing it changes no data |
 | `UPDATE_YTDLP` | `true` | container only: update yt-dlp on every start |
 
 ## How many slots?
@@ -81,6 +126,9 @@ See [VARIABLES.md](VARIABLES.md).
 | 512 MB | 1 | 4 | 2–3 |
 | 1 GB | 2 | 6 | 3 |
 | 2 GB and more | 3–4 | 8 | 4 |
+
+Slots are live: try a value with `/control` or the *Settings* page and watch
+memory on the *System* page before you put it in the environment.
 
 The *System* and *Queue* pages show the memory of the bot **and** of everything it
 started, which is what the server counts.

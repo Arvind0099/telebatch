@@ -7,18 +7,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 from aiohttp import web
 
 from telebatch.bot.views import QUALITIES
 from telebatch.core.batchfile import batch_name, dump_batch, parse_batch
+from telebatch.core.live import NOT_SAVED
 from telebatch.core.models import Job, Run, State
 from telebatch.core.variables import SHARED, NotSaved, VarExists
 from telebatch.db.store import StoreError
 from telebatch.utils import clock
 from telebatch.utils.masking import mask
 from telebatch.utils.text import safe_name
+
+LOG = logging.getLogger("telebatch.web")
 
 QUEUE_PREVIEW = 40   # waiting jobs listed per batch; the rest is a number
 MAX_STREAMS = 25
@@ -266,14 +270,49 @@ async def system(request: web.Request) -> web.Response:
     info, totals, sync, last, users, database = await asyncio.gather(
         app.system(), app.store.totals(), app.sync.status(), app.store.get("backup:last", {}), app.access.users(),
         app.store.library_state())
+    web_settings = app.live.describe(web_only=True)
     return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last, clock=clock.describe(),
               database=database,
               users=[{"id": uid, "note": note} for uid, note in users.items()],
               sources=[src.name for src in app.sources.sources], cookies=bool(await app.store.get("secret:cookies")),
+              # The values in use (live over env), and which were changed live.
               settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
                         "ready_limit": s.ready_limit, "attempts": s.attempts, "split_mb": s.split_mb,
                         "backup_hours": s.backup_hours, "auto_resume": s.auto_resume, "timezone": clock.name(),
-                        "demo": s.demo})
+                        "demo": s.demo},
+              shown={item["key"]: item["shown"] for item in web_settings},
+              changed=[item["key"] for item in web_settings if item["changed"]])
+
+
+# ── live settings ───────────────────────────────────────────────────
+# Only web settings: a web=False one (bot owners only) is unknown here,
+# for reading and for changing.
+async def get_settings(request: web.Request) -> web.Response:
+    return ok(settings=app_of(request).live.describe(web_only=True))
+
+
+async def update_setting(request: web.Request) -> web.Response:
+    """{key, value} or {key, reset: true}. Checked, stored, then applied;
+    the answer is the setting as the server now has it."""
+    app, data = app_of(request), await body(request)
+    live, key = app.live, data.get("key")
+    if not live.on_web(key):
+        return fail("Unknown setting.", 404)
+    reset = data.get("reset") is True
+    if not reset and data.get("value") is None:
+        return fail("No value given.")
+    try:
+        if reset:
+            await live.reset(key, by="dashboard")
+        else:
+            await live.set(key, data["value"], by="dashboard")
+    except ValueError as e:
+        return fail(str(e))
+    except Exception:
+        LOG.exception("Setting %s could not be saved", key)
+        return fail(NOT_SAVED, 503)
+    return ok(setting=live.item(key), changed=sum(item["changed"] for item in live.describe(web_only=True)),
+              clock=clock.describe())
 
 
 async def backup(request: web.Request) -> web.Response:
@@ -355,6 +394,8 @@ def register(r: web.UrlDispatcher) -> None:
     r.add_get("/api/logs", logs)
     r.add_get("/api/logs/download", logs_download)
     r.add_get("/api/system", system)
+    r.add_get("/api/settings", get_settings)
+    r.add_patch("/api/settings", update_setting)
     r.add_post("/api/backup", backup)
     r.add_post("/api/users", add_user)
     r.add_delete("/api/users/{id}", remove_user)
