@@ -9,6 +9,8 @@ import hashlib
 from collections.abc import AsyncIterator
 from typing import Protocol
 
+from telebatch.db.schema import SYNCED
+
 Change = tuple[str, str, dict | None]  # (table, id, row) — row None means "delete"
 
 
@@ -65,7 +67,7 @@ class MongoRemote:
 
     async def prepare(self) -> None:
         await self._client.admin.command("ping")
-        for table in ("files", "batches", "batch_items", "queue", "failures", "kv"):
+        for table in SYNCED:  # pulls ask for rows newer than the last one
             await self._db[table].create_index("updated_at")
 
     async def push(self, changes: list[Change]) -> None:

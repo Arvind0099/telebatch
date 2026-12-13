@@ -50,9 +50,61 @@ Triggers fill `batch_stats`, `items_fts` and `outbox`, so no code path can forge
 
 ## Changing the schema
 
-Append a script to `MIGRATIONS` in `db/schema.py`; never edit an old one. New synced
-columns also go into `SYNCED`. Migrations run at start, one transaction each. A database
-made by a newer version is refused instead of damaged.
+A migration is a SQL script in `MIGRATIONS` (`db/schema.py`). Its place in the list is
+its number; a database remembers the last one it ran in `PRAGMA user_version`. At start
+every missing one runs, each in its own transaction. A database made by a newer build
+is refused instead of damaged.
+
+To change the schema:
+
+1. **Append one new script** at the end of `MIGRATIONS`. Never edit, reorder or remove
+   an old one: databases out there already ran it. A test pins migration 1.
+2. **Make it independent.** Migrations are written in parallel on separate branches,
+   and a merge may put two of them in either order. Don't use a table or column that
+   another unmerged migration adds. No `BEGIN`/`COMMIT` inside (each script already
+   runs in one transaction).
+3. **Only add**: tables, indexes, columns with a default
+   (`ALTER TABLE t ADD COLUMN c TEXT NOT NULL DEFAULT ''`). Don't drop or rename what
+   older code or an older backup may still use.
+4. Run `python -m pytest tests/test_schema.py`. A fresh database and one upgraded from
+   the first release must come out identical, and every synced table must have its
+   outbox triggers.
+
+A new **synced** table (copied to MongoDB) also needs:
+
+* `id TEXT PRIMARY KEY` and `updated_at REAL NOT NULL` (the newer row wins), plus
+  `deleted INTEGER NOT NULL DEFAULT 0` if rows can go away (deleting is marking);
+* `outbox_triggers("my_table")` at the end of its own migration. Migration 1 creates
+  the triggers of the first six tables only and never changes;
+* its columns in `SYNCED` (MongoDB's `updated_at` index is made from that list);
+* a value in `_DEFAULTS` (`db/sync.py`) for a NOT NULL column whose default is not `""`,
+  or `0.0` for `*_at` / `ts`;
+* its name in `LIBRARY` if backups should carry it and the start-up pull should bring
+  it back. Tables that only matter while the bot runs stay out.
+
+A new column of a synced table: `ALTER TABLE` in a new migration, the column in
+`SYNCED`, and a `_DEFAULTS` value if needed. Old backups still merge, because only the
+columns both sides have are copied.
+
+```python
+_NOTES = """
+CREATE TABLE notes (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX notes_user ON notes(user_id, deleted);
+""" + outbox_triggers("notes")
+
+SYNCED = {..., "notes": ("id", "user_id", "text", "updated_at", "deleted")}
+
+MIGRATIONS: list[str] = [
+    _V1 + outbox_triggers(*_V1_SYNCED),  # 1: the first release (never edit)
+    _NOTES,                              # 2: notes
+]
+```
+
+Two branches that both appended a migration conflict on that line when merged: keep
+both, in either order, then run the tests. A database made by an unmerged branch may
+have had the other numbering; start such a test database from scratch.
 
 ## Another backend instead of MongoDB
 

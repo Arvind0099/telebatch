@@ -6,9 +6,15 @@ Two things are done by triggers so that no code path can forget them:
                  only, so they stay instant with millions of entries.
 * `outbox`       every change to a synced table leaves a note here. The sync
                  engine reads the notes and copies the rows to MongoDB.
+
+Changing the schema: append ONE new script to `MIGRATIONS`, never edit or
+reorder an old one (docs/DATABASE.md, "Changing the schema"). A new synced
+table brings its own outbox triggers: `outbox_triggers("my_table")` at the
+end of its script.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 
 # Synced tables and their columns. `id` is always the primary key and
@@ -103,11 +109,27 @@ END;
 """
 
 
-def _outbox_triggers() -> str:
+# The tables migration 1 created, frozen. Migration 1 must never change, so
+# it can't follow SYNCED: a table added there later gets its triggers from
+# its own migration instead.
+_V1_SYNCED = ("files", "batches", "batch_items", "queue", "failures", "kv")
+
+
+def outbox_triggers(*tables: str) -> str:
+    """SQL for the outbox triggers of these synced tables, for the migration
+    that creates them:
+
+        _V2 = "CREATE TABLE notes (id TEXT PRIMARY KEY, ...);" + outbox_triggers("notes")
+
+    Each insert, update and delete then leaves a note the sync engine sends
+    to MongoDB (only while `meta.mute` is '0', so merges are not echoed)."""
+    for table in tables:
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", table):
+            raise ValueError(f"not a table name: {table!r}")
     # DELETE + INSERT instead of INSERT OR REPLACE: inside a trigger the
     # conflict policy of the outer statement would win.
     out = []
-    for table in SYNCED:
+    for table in tables:
         for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
             out.append(f"""
 CREATE TRIGGER outbox_{table}_{event.lower()} AFTER {event} ON {table}
@@ -136,8 +158,13 @@ CREATE TRIGGER fts_upd AFTER UPDATE OF title ON batch_items WHEN OLD.title != NE
 END;
 """
 
-MIGRATIONS: list[str] = [_V1 + _outbox_triggers()]
-# To change the schema later: append a script here. Never edit an old one.
+# Migration n brings a database to `PRAGMA user_version` n. Each script runs
+# in its own transaction (no BEGIN/COMMIT inside) and must stand on its own:
+# migrations are written in parallel, and a merge may put them in any order.
+MIGRATIONS: list[str] = [
+    _V1 + outbox_triggers(*_V1_SYNCED),  # 1: the first release (never edit)
+    # Append new scripts here, one per change.
+]
 
 
 def has_fts(conn: sqlite3.Connection) -> bool:

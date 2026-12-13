@@ -13,4 +13,7 @@ changing the scheduler or the database. Run `python -m pytest` and `ruff check .
 - Settings only through `config.py`; no default credentials; secrets never in logs,
   backups or messages.
 - Bot texts are HTML: escape everything. Dashboard: `esc()` everything.
-- Schema changes: append to `MIGRATIONS`, never edit an old one.
+- Schema changes: append ONE independent script to `MIGRATIONS` (`db/schema.py`); never edit,
+  reorder or remove an old one. A new synced table ends its script with
+  `outbox_triggers("name")` and goes into `SYNCED` (and `LIBRARY` if backups carry it).
+  Recipe: docs/DATABASE.md "Changing the schema"; check: `python -m pytest tests/test_schema.py`.
