@@ -95,8 +95,8 @@ and `/control` accept.
 | `MAX_CRASHES` | 2 | 0–10 | a file that was running through more hard crashes is given up on |
 | `MAX_FILE_MB` | 0 | 0–1000000 | size limit per file, 0 = none |
 | `SPLIT_MB` | 1900 | 1–3900 | files above this are split. Raise it (to 3900) only for a premium account |
-| `MAX_BATCH_ITEMS` | 5000 | 1–100000 | links per batch |
-| `MAX_BATCH_FILE_MB` | 4 | 1–50 | size of a batch file |
+| `MAX_BATCH_ITEMS` | 5000 | 1–100000 | links per batch file, all its batches together |
+| `MAX_BATCH_FILE_MB` | 4 | 1–50 | size of a batch file, or of the text of a New batch on the dashboard |
 | `AUTO_RESUME` | true | | continue by itself after a restart; otherwise `/resume` |
 | `ALLOW_PRIVATE_URLS` | false | | env-only · allow links into private networks. Only if you trust every user |
 

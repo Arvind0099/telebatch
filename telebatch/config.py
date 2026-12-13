@@ -307,9 +307,11 @@ TUNABLES: tuple[Setting, ...] = (
             unit="MB", short="Split above", env="SPLIT_MB",
             help="Bigger files are uploaded in parts. Telegram's limit is 2000 MB (4000 MB with Premium)."),
     Setting("max_batch_items", "Links per batch", "Limits", "int", None, lo=1, hi=100_000, step=500,
-            short="Links per batch", env="MAX_BATCH_ITEMS", help="A longer list is refused."),
+            short="Links per batch", env="MAX_BATCH_ITEMS",
+            help="Links read from one batch file, all its batches together; the rest is left out."),
     Setting("max_batch_file_mb", "Batch file size", "Limits", "int", None, lo=1, hi=50, unit="MB",
-            short="Batch file", env="MAX_BATCH_FILE_MB", help="Bigger .txt/.json/.csv lists are refused."),
+            short="Batch file", env="MAX_BATCH_FILE_MB",
+            help="Bigger .txt/.json/.csv lists, and bigger texts of a New batch on the dashboard, are refused."),
     # Maintenance
     Setting("backup_hours", "Backup every", "Maintenance", "int", None, lo=0, hi=24 * 30, step=6,
             unit="h", zero="off", short="Backup every", env="BACKUP_HOURS",

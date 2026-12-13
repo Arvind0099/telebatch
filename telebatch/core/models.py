@@ -32,10 +32,12 @@ class Outcome(StrEnum):
 
 @dataclass(frozen=True)
 class Item:
-    """One line of a batch file."""
+    """One line of a batch file. `batch` names the batch it belongs to when a
+    file holds several ("" = the one it was submitted to)."""
     position: int
     title: str
     url: str
+    batch: str = ""
 
 
 @dataclass
@@ -98,6 +100,7 @@ class Job:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     crashes: int = 0
     tag: str = ""  # the API batch this file belongs to (core/apibatches.py), if any
+    seq: int = 0  # place in its submission: a file of several batches resumes in file order
 
     state: State = State.QUEUED
     outcome: Outcome | None = None
@@ -112,7 +115,7 @@ class Job:
         """What is needed to queue this job again (after a restart, retry)."""
         payload = {"position": self.position, "title": self.title, "url": self.url,
                    "file_id": self.file_id, "quality": self.quality, "lane": self.lane.value,
-                   "force": self.force}
+                   "force": self.force, "seq": self.seq}
         if self.tag:  # only when set: rows without one stay as they were
             payload["tag"] = self.tag
         return payload
@@ -124,7 +127,8 @@ class Job:
                   position=int(payload.get("position") or 0), title=payload.get("title") or "file",
                   url=payload["url"], file_id=payload["file_id"],
                   quality=payload.get("quality") or "720", lane=Lane(payload.get("lane") or "heavy"),
-                  force=bool(payload.get("force")), crashes=crashes, tag=str(payload.get("tag") or ""))
+                  force=bool(payload.get("force")), crashes=crashes, tag=str(payload.get("tag") or ""),
+                  seq=int(payload.get("seq") or 0))
         if id:
             job.id = id
         return job

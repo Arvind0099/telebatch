@@ -259,10 +259,15 @@ async def submit(request: web.Request) -> web.Response:
     if ref and not check and (earlier := await batches.replay(key, ref)):
         return _created(batches, earlier, made=False)
     text, filename = source(data, settings)
-    parsed = await asyncio.to_thread(parse_batch, text, filename, settings.max_batch_items)
+    parsed = await asyncio.to_thread(parse_batch, text, filename, settings.max_batch_items, name, app.file_key)
     problems = [mask(p) for p in parsed.problems[:20]]
     if not parsed.items:
         raise ApiError(422, "No usable link: nothing to download.", problems=problems, duplicates=parsed.duplicates)
+    if len(groups := parsed.groups()) > 1:
+        # One request is one API batch (one row, one tag, one count); each
+        # batch of a file numbers its files from 1, so they can't be mixed.
+        raise ApiError(422, f"This text holds {len(groups)} batches ([[name]] lines or \"batch\" entries). "
+                            "Send one request per batch.", batches=[n for n, _ in groups[:20]])
     if check:
         return ok(checked=True, name=name, quality=quality, total=len(parsed.items), duplicates=parsed.duplicates,
                   problems=problems)

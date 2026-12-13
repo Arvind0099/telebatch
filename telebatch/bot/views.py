@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from html import escape
 
-from telebatch.core.batchfile import ParsedBatch
+from telebatch.core.batchfile import ParsedBatch, batch_line, header_line
 from telebatch.core.models import Job, Outcome, Run, State
 from telebatch.utils.text import bar, clip, human_size, human_time
 
@@ -18,21 +18,64 @@ def quality_label(quality: str) -> str:
     return QUALITY_LABEL.get(quality, f"{quality}p")
 
 
+SHOWN_PROBLEMS = 5   # in the message; more come as a .txt
+SHOWN_BATCHES = 8
+
+
+def title_of(name: str, parsed: ParsedBatch) -> str:
+    """What a submission is called: its batch, or "3 batches"."""
+    groups = parsed.groups()
+    return groups[0][0] if len(groups) == 1 else f"{len(groups)} batches" if groups else name
+
+
+def problem_line(problem) -> str:
+    """'Line 4: no link — “nope”' (plain text)."""
+    where = problem.where() if hasattr(problem, "where") else ""
+    text = getattr(problem, "text", "")
+    reason = getattr(problem, "reason", str(problem))
+    return f"{where}: {reason}" + (f" — “{clip(text, 50)}”" if text else "") if where else str(problem)
+
+
 def preview(name: str, parsed: ParsedBatch, quality: str, force: bool) -> str:
-    lines = [f"📄 <b>{escape(clip(name, 120))}</b>", "", f"🔗 {len(parsed.items)} link(s)"]
+    groups = parsed.groups()
+    skipped = f" ({len(parsed.problems)} line(s) skipped)" if parsed.problems else ""
+    lines = [f"📄 <b>{escape(clip(title_of(name, parsed), 120))}</b>", "", f"🔗 {len(parsed.items)} link(s){skipped}"]
+    if len(groups) > 1:
+        lines.append(f"🗂 {len(groups)} batches:")
+        lines += [f"   • {escape(clip(batch, 60))} — {len(items)}" for batch, items in groups[:SHOWN_BATCHES]]
+        if len(groups) > SHOWN_BATCHES:
+            lines.append(f"   … and {len(groups) - SHOWN_BATCHES} more")
+    if parsed.shared:
+        lines.append(f"♻️ {parsed.shared} link(s) are in more than one batch: downloaded once, added to each")
     if parsed.duplicates:
         lines.append(f"♻️ {parsed.duplicates} repeated link(s) left out")
-    for item in parsed.items[:3]:
-        lines.append(f"   {item.position}. {escape(clip(item.title, 70))}")
-    if len(parsed.items) > 3:
-        lines.append(f"   … and {len(parsed.items) - 3} more")
+    if len(groups) == 1:
+        for item in parsed.items[:3]:
+            lines.append(f"   {item.position}. {escape(clip(item.title, 70))}")
+        if len(parsed.items) > 3:
+            lines.append(f"   … and {len(parsed.items) - 3} more")
     if parsed.problems:
         lines += ["", f"⚠️ {len(parsed.problems)} line(s) skipped:"]
-        lines += [f"   • {escape(clip(p, 90))}" for p in parsed.problems[:5]]
+        lines += [f"   • {escape(clip(problem_line(p), 110))}" for p in parsed.problems[:SHOWN_PROBLEMS]]
+        if len(parsed.problems) > SHOWN_PROBLEMS:
+            lines.append("   … all of them are in the attached file")
     lines += ["", f"🎞 Quality: <b>{quality_label(quality)}</b>"]
     if force:
         lines.append("🔁 Downloads again even if a file is in the library (see /settings)")
     return "\n".join(lines)
+
+
+def skipped_text(name: str, problems: list) -> str:
+    """Every skipped line of a file, for a .txt document (plain text)."""
+    out = [f"Skipped lines of {name}", ""]
+    for p in problems:
+        where = p.where() if hasattr(p, "where") else ""
+        reason = getattr(p, "reason", str(p))
+        text = getattr(p, "text", "")
+        out.append(f"{where}: {text}" if where and text else where or str(p))
+        if where:
+            out.append(f"   → {reason}")
+    return "\n".join(out) + "\n"
 
 
 def job_line(job: Job) -> str:
@@ -104,9 +147,17 @@ def overview(runs: list[Run], slots: dict, system: str, names: dict[int, str] | 
 
 
 def failure_text(rows: list[dict]) -> str:
-    """Failed files as a batch file that can be sent to the bot again."""
+    """Failed files as a batch file that can be sent to the bot again: each
+    batch under its [[name]], so every line goes back where it came from."""
     out = ["# Failed files. Fix or delete lines and send this file to the bot again.", ""]
-    for row in rows:
-        out.append(f"# {row['reason']}")
-        out.append(f"{row['title']}: {row['url']}")
-    return "\n".join(out) + "\n"
+    # Lines without a batch first: after a [[header]] they would join it.
+    batches = sorted(dict.fromkeys(row.get("batch_name") or "" for row in rows), key=bool)
+    for batch in batches:
+        if batch:
+            out.append(header_line(batch))
+        for row in rows:
+            if (row.get("batch_name") or "") == batch:
+                out.append(f"# {' '.join(str(row['reason']).split())}")
+                out.append(batch_line(row["title"], row["url"]))
+        out.append("")
+    return "\n".join(out).rstrip("\n") + "\n"

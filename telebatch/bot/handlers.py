@@ -13,10 +13,11 @@ from pathlib import Path
 
 from telebatch.bot import views
 from telebatch.bot.access import Level
-from telebatch.bot.router import button, command, help_text, keyboard, no_access
+from telebatch.bot.router import button, command, help_text, keyboard, no_access, send_long, text_file
 from telebatch.core.batchfile import ParsedBatch, batch_name, parse_batch
 from telebatch.core.variables import SHARED, VarError, clean_hosts, clean_name
 from telebatch.db.store import StoreError
+from telebatch.storage import thumbs
 from telebatch.storage.telegram import flood_seconds
 from telebatch.utils import clock, proc
 from telebatch.utils.text import clip, human_size, human_time
@@ -51,8 +52,9 @@ async def on_document(app, message) -> None:
         return
     data = await message.download(in_memory=True)
     raw = bytes(data.getbuffer())
-    parsed = await asyncio.to_thread(parse_batch, raw, name, app.settings.max_batch_items)
-    await _offer(app, message, message.caption or batch_name(name), parsed)
+    default = batch_name(message.caption or name)  # for lines without a [[batch]] of their own
+    parsed = await asyncio.to_thread(parse_batch, raw, name, app.settings.max_batch_items, default, app.file_key)
+    await _offer(app, message, default, parsed)
 
 
 async def on_links(app, message) -> None:
@@ -61,25 +63,35 @@ async def on_links(app, message) -> None:
     if await app.access.level(user_id) < Level.USER:
         await message.reply_text(no_access(user_id))
         return
-    parsed = parse_batch(message.text or "", limit=app.settings.max_batch_items)
+    parsed = parse_batch(message.text or "", limit=app.settings.max_batch_items, default=app.default_name(),
+                         key=app.file_key)
     parsed.problems.clear()  # chat text around the links is not an error
     if not parsed.items:
         await message.reply_text(help_text(await app.access.level(user_id)))
         return
-    await _offer(app, message, clock.fmt(None, "Links %Y-%m-%d"), parsed)
+    await _offer(app, message, app.default_name(), parsed)
 
 
 async def _offer(app, message, name: str, parsed: ParsedBatch) -> None:
     if not parsed.items:
-        text = "\n".join(f"• {escape(p)}" for p in parsed.problems[:8])
-        await message.reply_text(f"⚠️ No links found in that file.\n\n{text}")
+        text = "\n".join(f"• {escape(views.problem_line(p))}" for p in parsed.problems[:views.SHOWN_PROBLEMS])
+        await message.reply_text(f"⚠️ No links found in that file.\n\n{text}".strip())
+        await _send_skipped(message, name, parsed)
         return
     options = await app.user_options(message.from_user.id)
-    pending = Pending(message.from_user.id, batch_name(name), parsed, options["quality"], options["force"])
+    pending = Pending(message.from_user.id, views.title_of(batch_name(name), parsed), parsed,
+                      options["quality"], options["force"])
     token = secrets.token_hex(6)
     app.pending.put(token, pending)
     await message.reply_text(views.preview(pending.name, parsed, pending.quality, pending.force),
                              reply_markup=_offer_buttons(token, pending))
+    await _send_skipped(message, name, parsed)
+
+
+async def _send_skipped(message, name: str, parsed: ParsedBatch) -> None:
+    """More skipped lines than the message shows: all of them, as a file."""
+    if len(parsed.problems) > views.SHOWN_PROBLEMS:
+        await message.reply_document(text_file(views.skipped_text(name, parsed.problems), f"Skipped lines of {name}"))
 
 
 def _offer_buttons(token: str, pending: Pending):
@@ -102,10 +114,17 @@ async def new_button(app, query, args) -> None:
         app.pending.pop(token)  # a double tap finds nothing
         await query.answer("Starting…")
         await app.save_user_options(pending.user_id, quality=pending.quality)
-        run = await app.scheduler.submit(pending.user_id, pending.name, pending.parsed.items,
-                                         pending.quality, pending.force)
-        await query.message.edit_text(f"🚀 <b>{escape(pending.name)}</b>\n\n{run.total} file(s) queued…")
-        await app.reporter.attach(run, query.message)
+        runs = await app.scheduler.submit_many(pending.user_id, pending.parsed.groups(), pending.quality,
+                                               pending.force)
+        if len(runs) == 1:
+            await query.message.edit_text(f"🚀 <b>{escape(pending.name)}</b>\n\n{runs[0].total} file(s) queued…")
+            await app.reporter.attach(runs[0], query.message)
+            return
+        shared = pending.parsed.shared
+        note = f" ({shared} repeated link(s): downloaded once, added to each batch)" if shared else ""
+        await query.message.edit_text(f"🚀 {sum(r.total for r in runs)} file(s) in {len(runs)} batches queued…{note}")
+        for run in runs:  # one live card per batch
+            await app.announce(run, f"📦 <b>{escape(run.name)}</b>: {run.total} file(s) queued…")
     elif action in views.QUALITIES:
         pending.quality = action
         await query.message.edit_text(views.preview(pending.name, pending.parsed, pending.quality, pending.force),
@@ -162,8 +181,13 @@ async def cancel(app, message, args) -> None:
         return
     if args.isdigit():
         jobs = [j for run in runs for j in run.jobs.values() if j.position == int(args)]
-        done = [await app.scheduler.cancel_job(j.id) for j in jobs]
-        await message.reply_text(f"🛑 File {args} cancelled." if any(done) else f"File {args} is not in your queue.")
+        if len(jobs) > 1:  # every batch counts from 1: which one is meant?
+            rows = [[(f"🛑 #{args} in {clip(j.batch_name, 40)}", f"cjob:{j.id}")] for j in jobs[:10]]
+            await message.reply_text(f"File {args} is in {len(jobs)} of your batches. Which one?",
+                                     reply_markup=keyboard(rows))
+            return
+        done = bool(jobs) and await app.scheduler.cancel_job(jobs[0].id)
+        await message.reply_text(f"🛑 File {args} cancelled." if done else f"File {args} is not in your queue.")
         return
     if len(runs) == 1:
         count = await app.scheduler.cancel_run(runs[0].id)
@@ -195,6 +219,23 @@ async def cancel_button(app, query, args) -> None:
         return
     await query.answer("Stopping…")
     await app.scheduler.cancel_run(run.id)
+
+
+@button("cjob")
+async def cancel_job_button(app, query, args) -> None:
+    """One file of one batch, picked after /cancel <number>."""
+    user_id = query.from_user.id
+    job = next((run.jobs[args[0]] for run in app.scheduler.runs.values() if args and args[0] in run.jobs), None)
+    if not job:
+        await query.answer("That file is over already.", show_alert=True)
+        return
+    if job.user_id != user_id and await app.access.level(user_id) < Level.SUDO:
+        await query.answer("That is not your file.", show_alert=True)
+        return
+    done = await app.scheduler.cancel_job(job.id)
+    await query.answer("Cancelled" if done else "It is over already")
+    await query.message.edit_text(f"🛑 File {job.position} of <b>{escape(clip(job.batch_name, 60))}</b> cancelled."
+                                  if done else "That file is over already.")
 
 
 @button("keep")
@@ -363,7 +404,7 @@ async def _settings(app, user_id: int):
     text = (f"⚙️ <b>Your settings</b>\n\n🎞 Quality: <b>{views.quality_label(o['quality'])}</b>\n"
             f"🔁 Download known files again: <b>{'yes' if o['force'] else 'no'}</b>\n"
             f"✍️ Caption: {escape(o['caption']) if o['caption'] else '<i>none</i>'}\n"
-            f"🖼 Thumbnail: {'set' if o['thumb'] else '<i>from the video</i>'}\n\n"
+            f"🖼 Thumbnail: {'set' if o['thumb'] else '<i>the default one</i>' if any(o['default_thumbs'].values()) else '<i>from the video</i>'}\n\n"
             "<code>/caption text</code> adds a line to every upload, <code>/caption</code> alone removes it.\n"
             "Send a photo with <code>/thumb</code> as its caption to use it as thumbnail, <code>/thumb</code> alone removes it.")
     picks = [(("● " if q == o["quality"] else "") + views.quality_label(q), f"set:quality:{q}") for q in views.QUALITIES]
@@ -409,6 +450,38 @@ async def thumb(app, message, args) -> None:
     data = await asyncio.to_thread(target.read_bytes)
     await app.store.set(f"thumb:{user_id}", base64.b64encode(data).decode())
     await message.reply_text("🖼 Thumbnail saved.")
+
+
+@command("defthumb", "Default thumbnail of everybody's videos or documents", Level.OWNER, "video|document [clear]")
+async def default_thumb(app, message, args) -> None:
+    kind, _, rest = args.lower().partition(" ")
+    if kind.rstrip("s") in thumbs.KINDS:
+        kind = kind.rstrip("s")
+    if kind not in thumbs.KINDS:
+        info = await app.thumbs_info()
+        state = "   ".join(f"{name}: <b>{'set' if info['thumbs'][k]['set'] else 'none'}</b>"
+                           for k, name in (("video", "🎬 Videos"), ("document", "📄 Documents")))
+        own = f"\n\n{info['own']} user(s) have a /thumb of their own, which is used instead." if info["own"] else ""
+        await message.reply_text(
+            f"🖼 <b>Default thumbnails</b>\n\n{state}\n\nThey are used for everybody without a /thumb of their own. "
+            "Send a photo with <code>/defthumb video</code> or <code>/defthumb document</code> as its caption, or "
+            f"reply to one. <code>/defthumb video clear</code> removes it.{own}")
+        return
+    if rest.strip() == "clear":
+        removed = await app.drop_default_thumb(kind)
+        await message.reply_text(f"🖼 The default {kind} thumbnail is removed." if removed else "There is none.")
+        return
+    source = message if message.photo or message.document else message.reply_to_message
+    picture = source and (source.photo or (source.document if str(getattr(source.document, "mime_type", "") or "")
+                                           .startswith("image/") else None))
+    if not picture:
+        raise StoreError(f"Send a photo with /defthumb {kind} as its caption, or reply to one.")
+    if (getattr(picture, "file_size", 0) or 0) > thumbs.MAX_BYTES:
+        raise StoreError(thumbs.TOO_LARGE)
+    data = await source.download(in_memory=True)
+    info = (await app.set_default_thumb(kind, bytes(data.getbuffer())))["thumbs"][kind]
+    await message.reply_text(f"🖼 Default {kind} thumbnail saved ({info['width']}×{info['height']}). "
+                             "Users with a /thumb of their own keep theirs.")
 
 
 # ── variables ───────────────────────────────────────────────────────
@@ -593,7 +666,7 @@ async def stats(app, message, args) -> None:
 async def users(app, message, args) -> None:
     found = await app.access.users()
     lines = [f"<code>{uid}</code> {escape(note)}" for uid, note in found.items()]
-    await message.reply_text("👥 <b>Users</b>\n\n" + ("\n".join(lines[:80]) or "Only owners and sudo users."))
+    await send_long(message, "👥 <b>Users</b>\n\n" + ("\n".join(lines) or "Only owners and sudo users."), "users")
 
 
 @command("allow", "Give somebody access", Level.SUDO, "id [name]")

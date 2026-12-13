@@ -198,6 +198,16 @@ class DatabaseTest(CoreTest):
             await core.store.unset("none")
             self.assertEqual(await core.store.get("none", "x"), "x")
 
+    async def test_kv_ids_match_the_prefix_exactly(self):
+        async with self.core() as core:
+            for key in ("thumb:5", "thumb:default:video", "thumb;next", "thumbs", "THUMB:6", "thumb:7"):
+                await core.store.set(key, {"jpg": "x"})
+            await core.store.unset("thumb:7")
+            self.assertEqual(await core.store.kv_ids("thumb:"), ["thumb:5", "thumb:default:video"])
+            self.assertEqual(await core.store.kv_ids("thumb:", limit=1), ["thumb:5"])
+            with self.assertRaises(ValueError):
+                await core.store.kv_ids("")
+
     async def test_housekeeping(self):
         async with self.core() as core:
             await core.db.write(lambda c: c.executemany(

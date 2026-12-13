@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -13,7 +14,7 @@ from telebatch.config import Settings
 from telebatch.core.errors import JobError
 from telebatch.core.models import Job, Part
 from telebatch.sources.base import Fetched
-from telebatch.storage import media
+from telebatch.storage import media, thumbs
 from telebatch.utils.text import clip
 
 LOG = logging.getLogger("telebatch.telegram")
@@ -56,7 +57,10 @@ class TelegramStorage:
 
     async def _send(self, job: Job, kind: str, path: Path, label: str, options: dict, work_dir: Path) -> Part:
         caption = self.caption(job, label, options)
-        thumb = options.get("thumb") or None
+        # The user's own, else the owner's default for this kind, else (videos) a frame.
+        thumb = options.get("thumb") or (options.get("default_thumbs") or {}).get(thumbs.kind_for(kind)) or None
+        if thumb and not await asyncio.to_thread(os.path.isfile, thumb):
+            thumb = None  # replaced or removed meanwhile: an upload never fails for a picture
         size = path.stat().st_size
         common = {"chat_id": self.settings.storage_chat, "caption": caption, "thumb": thumb,
                   "progress": self._progress(job)}

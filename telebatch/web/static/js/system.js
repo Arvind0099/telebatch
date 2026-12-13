@@ -1,4 +1,4 @@
-import {$, api, ask, esc, icon, latest, setNumber, size, span, stat, toast, when} from './core.js';
+import {$, $$, api, ask, esc, icon, latest, setNumber, size, span, stat, toast, when} from './core.js';
 import {mountApiTile} from './apikeys.js';
 import {mountVars} from './vars.js';
 
@@ -13,6 +13,7 @@ export function mount(page) {
   </section>
   <div class="two"><section class="tile"><div class="top"><span class="label">Who has access</span><span class="gl">${icon('users')}</span></div><div id="users"></div><div class="row spaced"><button class="btn sm" id="addUser">${icon('plus')} Add user</button></div></section>
   <section class="tile"><div class="top"><span class="label">Settings · live</span><a class="btn sm" href="/settings">Change</a></div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>
+  ${thumbTile()}
   <section class="tile spaced" id="varsTile" aria-label="Variables"></section>
   <section class="tile spaced" id="api" aria-label="API access"></section>`;
   const el = id => $('#' + id, page);
@@ -63,6 +64,59 @@ export function mount(page) {
   load();
   mountVars($('#varsTile', page));
   const apiTile = mountApiTile(el('api'));
+  const stopThumbs = thumbs($('#thumbs', page));
   const timer = setInterval(() => { if (!document.hidden) { load(); apiTile.load(); } }, 15000);
-  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); };
+  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); stopThumbs(); };
+}
+
+/* ── default thumbnails: one for videos, one for documents ── */
+const THUMB_KINDS = [['video', 'Videos', 'Audio files use it too. Without one, a frame of the video.'], ['document', 'Documents', 'Without one, Telegram shows a file icon.']];
+const THUMB_MAX = 8 * 1024 * 1024;
+
+function thumbTile() {
+  return `<section class="tile spaced" id="thumbs"><div class="top"><span class="label">Default thumbnails</span><span class="gl">${icon('video')}</span></div>
+    <div class="sub">For every upload of somebody without a thumbnail of their own (/thumb). A JPG, PNG or WebP picture becomes a JPEG of at most 320 px.</div>
+    <div class="thumbs">${THUMB_KINDS.map(([kind, label, note]) => `<div class="thumb" data-kind="${kind}">
+      <div class="pic"><img alt="${label}: the default thumbnail" hidden><span class="sub">None</span></div>
+      <div class="grow"><b>${label}</b><div class="sub meta">${note}</div>
+        <div class="row wrap spaced"><button class="btn sm pri" data-pick>${icon('upload')} Upload</button><button class="btn sm bad" data-unset hidden>Remove</button></div>
+        <input type="file" accept="image/jpeg,image/png,image/webp" hidden></div></div>`).join('')}</div>
+    <div class="sub spaced" data-hint hidden></div></section>`;
+}
+
+function thumbs(tile) {
+  const notes = Object.fromEntries(THUMB_KINDS.map(([k, , note]) => [k, note]));
+  function render(d) {
+    for (const box of $$('.thumb', tile)) {
+      const t = d.thumbs[box.dataset.kind] || {}, img = $('img', box);
+      img.hidden = !t.set; $('.pic>.sub', box).hidden = t.set; $('[data-unset]', box).hidden = !t.set;
+      if (t.set) img.src = `/api/thumbs/${box.dataset.kind}.jpg?v=${t.updated}`; else img.removeAttribute('src');
+      $('.meta', box).textContent = t.set ? `${t.width}×${t.height} · ${size(t.size)} · ${when(t.updated)}` : notes[box.dataset.kind];
+    }
+    const hint = $('[data-hint]', tile);
+    hint.hidden = !d.own;
+    hint.textContent = d.own ? `${d.own.toLocaleString()} user(s) have a thumbnail of their own (/thumb), which is used instead` + (d.owner_has_own ? ', you as well.' : '.') : '';
+  }
+  const load = () => api('/api/thumbs').then(render).catch(e => toast(e.message, 'bad'));
+  tile.onclick = async e => {
+    const b = e.target.closest('button'), box = b && b.closest('.thumb');
+    if (!box) return;
+    if ('pick' in b.dataset) { $('input[type=file]', box).click(); return; }
+    if (!await ask({title: 'Remove this default thumbnail?', text: 'Uploads without a thumbnail of their own get none (videos: a frame of the video).', confirm: 'Remove', danger: true})) return;
+    try { render(await api('/api/thumbs/' + box.dataset.kind, {method: 'DELETE'})); toast('Removed', 'ok'); }
+    catch (err) { toast(err.message, 'bad'); }
+  };
+  tile.onchange = async e => {
+    const input = e.target, box = input.closest('.thumb'), file = input.files && input.files[0];
+    input.value = '';
+    if (!file || !box) return;
+    if (file.size > THUMB_MAX) { toast('That picture is too big: at most 8 MB.', 'bad'); return; }
+    const button = $('[data-pick]', box);
+    button.disabled = true;
+    try { render(await api('/api/thumbs/' + box.dataset.kind, {method: 'PUT', raw: file})); toast('Thumbnail saved', 'ok'); }
+    catch (err) { toast(err.message, 'bad'); }
+    finally { button.disabled = false; }
+  };
+  load();
+  return () => { tile.onclick = tile.onchange = null; };
 }

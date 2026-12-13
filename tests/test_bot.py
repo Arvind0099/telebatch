@@ -1,5 +1,7 @@
 """Commands and buttons with a pretend Telegram."""
 import asyncio
+import shutil
+import subprocess
 import time
 import unittest
 from collections import Counter
@@ -42,7 +44,7 @@ class Message:
         self.client.replies.append(note)
         return note
 
-    async def reply_document(self, document):
+    async def reply_document(self, document, **_):
         self.client.documents.append(document)
 
     async def edit_text(self, text, reply_markup=None):
@@ -113,11 +115,13 @@ class BotTest(CoreTest):
         app = SimpleNamespace(
             settings=Runtime(replace(self.c.env, owner_ids=(OWNER,), sudo_ids=(SUDO,)), self.c.live), live=self.c.live,
             store=self.c.store,
-            scheduler=self.c.scheduler, sync=self.c.sync, client=client, pending=TTLCache(60), last_query=TTLCache(60), deliveries={})
+            scheduler=self.c.scheduler, sync=self.c.sync, client=client, pending=TTLCache(60), last_query=TTLCache(60), deliveries={},
+            sources=self.c.scheduler.sources)
         app.access = Access(app.settings, self.c.store)
         app.variables = self.c.scheduler.variables = Variables(self.c.store)
         await app.variables.load()
-        for name in ("user_options", "save_user_options", "thumb_path", "announce", "resume"):
+        for name in ("user_options", "save_user_options", "thumb_path", "announce", "resume", "file_key", "default_name",
+                     "default_thumb", "set_default_thumb", "drop_default_thumb", "thumbs_info"):
             setattr(app, name, getattr(App, name).__get__(app))
 
         async def system():
@@ -280,6 +284,109 @@ class BotTest(CoreTest):
         self.assertIn("1 link(s)", self.client.replies[-1].text)
         await handlers.on_links(self.app, Message(self.client, "hello"))
         self.assertIn("/status", self.client.replies[-1].text)
+
+    async def test_several_batches_in_one_file(self):
+        text = ("Intro: http://x/i\n[[Polity]]\nC1: http://x/p1\nC2: http://x/s\n[[History]] C1: http://x/s\n"
+                + "\n".join(f"bad <{i}>" for i in range(7)))
+        self.client.documents.clear()
+        card = await self.offer(text, "Mixed & more.txt")
+        for part in ("3 batches", "Mixed &amp; more — 1", "Polity — 2", "History — 1", "4 link(s) (7 line(s) skipped)",
+                     "1 link(s) are in more than one batch", "Line 6: no link — “bad &lt;0&gt;”", "attached file"):
+            self.assertIn(part, card.text)
+        [skipped] = self.client.documents
+        self.assertEqual(skipped.name, "Skipped lines of Mixed & more.txt")
+        content = skipped.getvalue().decode()
+        self.assertIn("Line 6: bad <0>\n   → no link", content)
+        self.assertEqual(content.count("→ no link"), 7)
+        await self.press(f"new:{card.buttons()[0].split(':')[1]}:go", card)
+        self.assertEqual(card.text, "🚀 4 file(s) in 3 batches queued… (1 repeated link(s): downloaded once, "
+                                    "added to each batch)")
+        runs = self.c.scheduler.runs_of(USER)
+        self.assertEqual([r.name for r in runs], ["Mixed & more", "Polity", "History"])
+        await self.c.idle()
+        await self.wait_for(lambda: sum("Done" in m.text for m in self.client.replies) == 3)
+        self.assertEqual(self.c.source.calls["http://x/s"], 1)
+
+    async def test_problems_without_links_and_pasted_headers(self):
+        self.client.documents.clear()
+        reply = await self.offer("\n".join(f"nothing {i}" for i in range(9)))
+        self.assertIn("No links found", reply.text)
+        self.assertEqual(reply.text.count("• "), 5)
+        self.assertEqual(len(self.client.documents), 1, "the full list as a file")
+        await handlers.on_links(self.app, Message(self.client, "[[Pasted]]\nA: http://x/a\n[[Two]] B: http://x/b"))
+        self.assertIn("2 batches", self.client.replies[-1].text)
+
+    async def test_cancel_a_number_that_is_in_several_batches(self):
+        self.c.source.delay = 5
+        await self.c.scheduler.submit_many(USER, parse_batch("[[A]]\nA1: http://x/a1\nA2: http://x/a2\n[[B]]\n"
+                                                             "B1: http://x/b1\n").groups())
+        reply = await self.say("/cancel 1")
+        self.assertIn("File 1 is in 2 of your batches", reply.text)
+        jobs = {j.batch_name: j for run in self.c.scheduler.runs_of(USER) for j in run.jobs.values() if j.position == 1}
+        self.assertEqual(reply.buttons(), [f"cjob:{jobs['A'].id}", f"cjob:{jobs['B'].id}"])
+        await self.app.access.allow(77)
+        self.assertIn("not your file", (await self.press(f"cjob:{jobs['B'].id}", reply, user=77)).alerts[0][0])
+        await self.press(f"cjob:{jobs['B'].id}", reply)
+        self.assertEqual(reply.text, "🛑 File 1 of <b>B</b> cancelled.")
+        self.assertIn("over already", (await self.press(f"cjob:{jobs['B'].id}", reply)).alerts[0][0])
+        self.assertIn("File 1 cancelled", (await self.say("/cancel 1")).text)
+        self.assertIn("not in your queue", (await self.say("/cancel 9")).text)
+        self.assertEqual([j.title for run in self.c.scheduler.runs_of(USER) for j in run.jobs.values()], ["A2"])
+
+    async def test_long_answers_come_with_the_full_text(self):
+        message = Message(self.client)
+        self.client.documents.clear()
+        short = await router.send_long(message, "<b>short</b>")
+        self.assertEqual((short.text, self.client.documents), ("<b>short</b>", []))
+        rows = [f"<b>{i}</b> Name &amp; co" for i in range(400)]
+        head = await router.send_long(message, "\n".join(rows), "users")
+        self.assertLessEqual(len(head.text), 4096)
+        self.assertTrue(head.text.endswith("… the full text is attached."))
+        self.assertEqual(head.text.count("<b>"), head.text.count("</b>"))
+        [document] = self.client.documents
+        self.assertEqual(document.name, "users.txt")
+        full = document.getvalue().decode()
+        self.assertEqual(full.splitlines()[-1], "399 Name & co", "plain text, nothing left out")
+        cut = await router.send_long(message, "<i>" + "x" * 5000 + "</i>")
+        self.assertTrue(cut.text.startswith("<i>x") and "</i>\n\n…" in cut.text, "a cut tag is closed")
+        for i in range(60):
+            await self.app.access.allow(1000 + i, "N" * 80)
+        self.client.documents.clear()
+        self.assertIn("full text is attached", (await self.say("/users", SUDO)).text)
+        self.assertEqual(len(self.client.documents), 1)
+
+    async def test_default_thumbnails_from_the_bot(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is not installed")
+        png = self.folder / "pic.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=300x600", "-frames:v", "1",
+                        "-y", str(png)], check=True)
+        data = png.read_bytes()
+        self.assertIsNone(await self.say("/defthumb video", USER, photo=SimpleNamespace(file_size=len(data)), data=data))
+        self.assertIn("Send a photo", (await self.say("/defthumb video", OWNER)).text)
+        saved = await self.say("/defthumb videos", OWNER, photo=SimpleNamespace(file_size=len(data)), data=data)
+        self.assertIn("Default video thumbnail saved (160×320)", saved.text)
+        self.assertIn("Videos: <b>set</b>", (await self.say("/defthumb", OWNER)).text)
+        self.assertIn("the default one", (await self.say("/settings", USER)).text)
+        storage = TelegramStorage(self.client, replace(SETTINGS, storage_chat=-1001234), self.app.user_options)
+        from telebatch.sources import Fetched
+        doc = self.folder / "a.pdf"
+        doc.write_bytes(b"%PDF")
+        job = Job(USER, "b", "B", 1, "T", "http://x", "f", "720", Lane.LIGHT)
+        await storage.upload(job, Fetched(doc), self.folder)
+        self.assertIsNone(self.client.sent[-1][2]["thumb"], "documents have no default yet")
+        reply = Message(self.client, document=SimpleNamespace(file_size=len(data), mime_type="image/png"), data=data)
+        await self.say("/defthumb document", OWNER, reply_to_message=reply)
+        await storage.upload(job, Fetched(doc), self.folder)
+        self.assertTrue(self.client.sent[-1][2]["thumb"].endswith(".jpg"))
+        await self.app.save_user_options(USER)  # a user's own /thumb wins
+        options = {**await self.app.user_options(USER), "thumb": str(self.folder / "gone.jpg")}
+        await storage._send(job, "document", doc, "", options, self.folder)
+        self.assertIsNone(self.client.sent[-1][2]["thumb"], "a picture that vanished is left out, not an error")
+        self.assertIn("removed", (await self.say("/defthumb document clear", OWNER)).text)
+        self.assertIn("There is none", (await self.say("/defthumb document clear", OWNER)).text)
+        self.assertIn("not a picture", (await self.say("/defthumb video", OWNER, photo=SimpleNamespace(file_size=3),
+                                                       data=b"abc")).text)
 
     async def test_cancel_needs_a_second_tap_and_the_right_person(self):
         self.c.source.delay = 5

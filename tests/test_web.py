@@ -4,7 +4,9 @@ import gzip
 import json
 import logging
 import re
+import shutil
 import sqlite3
+import subprocess
 from dataclasses import replace
 from unittest import mock
 
@@ -34,6 +36,7 @@ class WebTest(CoreTest):
         self.files = f"http://127.0.0.1:{self.file_runner.addresses[0][1]}"
         self.gate = asyncio.Event()
         self.gate.set()
+        self.served = []
         await self.boot()
 
     async def boot(self, **changes):
@@ -54,6 +57,7 @@ class WebTest(CoreTest):
         await self.file_runner.cleanup()
 
     async def serve(self, request):
+        self.served.append(request.path)
         await self.gate.wait()
         if "missing" in request.path:
             return web.Response(status=404)
@@ -196,6 +200,116 @@ class WebTest(CoreTest):
         await self.quiet()
         status = await self.call("GET", "/api/status")
         self.assertEqual(status["finished"][0]["counts"], {"existing": 2})
+
+    async def raw(self, method, path, data: bytes, status=200, content_type="image/png"):
+        async with self.http.request(method, self.base + path, data=data,
+                                     headers={"X-Requested-With": "telebatch", "Content-Type": content_type}) as r:
+            self.assertEqual(r.status, status, f"{method} {path}: {await r.text()}")
+            return await r.json()
+
+    async def test_new_batch_check_then_start(self):
+        await self.login()
+        f = self.files
+        text = (f"Intro: {f}/i.pdf\nTHUMBNAIL: {f}/cover.jpg\n[[Polity]]\nC1: {f}/p1.pdf\nC2: {f}/s.pdf\n"
+                f"[[History]] C1: {f}/s.pdf\nnope <b>\nC3: {f}/p3.pdf\nC3 again: {f}/p3.pdf\n")
+        check = await self.call("POST", "/api/submit/check", {"text": text, "name": " My  file "})
+        self.assertEqual({k: check[k] for k in ("files", "unique", "shared", "duplicates", "default_name", "problem_count")},
+                         {"files": 5, "unique": 4, "shared": 1, "duplicates": 1, "default_name": "My file", "problem_count": 1})
+        self.assertEqual(check["batches"], [{"name": "My file", "files": 1}, {"name": "Polity", "files": 3},
+                                            {"name": "History", "files": 1}])
+        self.assertEqual(check["problems"], [{"line": 7, "where": "Line 7", "text": "nope <b>", "reason": "no link"}])
+        self.assertEqual((await self.app.store.totals())["batches"], 0, "a check writes nothing")
+        self.assertEqual(await self.app.db.value("SELECT COUNT(*) FROM queue"), 0)
+        empty = await self.call("POST", "/api/submit/check", {})
+        self.assertEqual((empty["files"], empty["default_name"]), (0, clock.fmt(None, "Links %Y-%m-%d")))
+        self.assertEqual(empty["max_mb"], self.app.settings.max_batch_file_mb)
+        json_check = await self.call("POST", "/api/submit/check",
+                                     {"text": json.dumps({"A": {"x": f"{f}/x.pdf"}}), "kind": "json"})
+        self.assertEqual((json_check["format"], json_check["batches"]), ("json", [{"name": "A", "files": 1}]))
+        self.assertIn("not valid JSON", (await self.call("POST", "/api/submit/check", {"text": "[[A]]", "kind": "json"},
+                                                         status=400))["error"])
+
+        r = await self.call("POST", "/api/submit", {"text": text, "name": "My file", "quality": "480"})
+        self.assertEqual((len(r["ids"]), r["id"], r["total"], r["unique"], r["problems"], r["duplicates"]),
+                         (3, r["ids"][0], 5, 4, ["line 7: no link"], 1))
+        await self.quiet()
+        page = await self.call("GET", "/api/batches?order=name")
+        self.assertEqual(sorted((b["name"], b["items"]) for b in page["batches"]),
+                         [("History", 1), ("My file", 1), ("Polity", 3)])
+        self.assertEqual(sum(1 for path in self.served if path == "/s.pdf"), 1, "a file in two batches is fetched once")
+        history = next(b for b in page["batches"] if b["name"] == "History")
+        export = await self.call("GET", f"/api/batches/{history['id']}/export")
+        self.assertEqual(export, f"C1: {f}/s.pdf\n")
+
+    async def test_new_batch_refusals(self):
+        await self.login()
+        await self.app.live.set("max_batch_file_mb", 1, by="test")  # live: read at the moment of use
+        big = "a: https://x/y\n" * 70_000  # 1.05 MB
+        for body in ({"text": big}, {"text": big + "x" * 1_200_000}):
+            self.assertIn("at most 1 MB", (await self.call("POST", "/api/submit/check", body, status=400))["error"])
+            self.assertIn("at most 1 MB", (await self.call("POST", "/api/submit", body, status=400))["error"])
+        for body, error in (({"text": "  "}, "Choose a .txt"), ({"text": "nothing"}, "No links found"),
+                            ({"text": "{", "kind": "json"}, "not valid JSON"),
+                            ({"text": "a: https://x/y", "quality": "9999"}, "Unknown quality")):
+            self.assertIn(error, (await self.call("POST", "/api/submit", body, status=400))["error"])
+        await self.call("POST", "/api/submit", {"name": "Kept", "text": f"a: {self.files}/k.pdf"})
+        await self.quiet()
+        kept = (await self.call("GET", "/api/batches"))["batches"][0]
+        await self.call("PATCH", f"/api/batches/{kept['id']}", {"locked": True})
+        text = f"[[Fresh]]\nb: {self.files}/b.pdf\n[[kept]]\nc: {self.files}/c.pdf"
+        self.assertIn("locked", (await self.call("POST", "/api/submit", {"text": text}, status=400))["error"])
+        self.assertEqual((await self.call("GET", "/api/batches"))["total"], 1, "nothing of the file was made")
+        self.assertEqual(self.app.scheduler.runs, {})
+
+    async def test_default_thumbnails(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is not installed")
+        await self.login()
+        png = self.folder / "wide.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=800x400", "-frames:v", "1",
+                        "-y", str(png)], check=True)
+        info = await self.call("GET", "/api/thumbs")
+        self.assertEqual((info["thumbs"]["video"]["set"], info["own"]), (False, 0))
+        r = await self.raw("PUT", "/api/thumbs/video", png.read_bytes())
+        video = r["thumbs"]["video"]
+        self.assertEqual((video["set"], video["width"], video["height"]), (True, 320, 160))
+        self.assertFalse(r["thumbs"]["document"]["set"])
+        async with self.http.get(self.base + "/api/thumbs/video.jpg") as picture:
+            self.assertEqual((picture.status, picture.content_type), (200, "image/jpeg"))
+            self.assertEqual((await picture.read())[:3], b"\xff\xd8\xff")
+        options = await self.app.user_options(42)
+        self.assertTrue(options["default_thumbs"]["video"].endswith(".jpg"))
+        self.assertEqual(options["default_thumbs"]["document"], "")
+        copies = list((self.app.settings.data_dir / "thumbs").glob("default-video-*.jpg"))
+        self.assertEqual(len(copies), 1)
+        copies[0].unlink()  # a wiped disk: written again from the database
+        self.assertTrue((await self.app.user_options(42))["default_thumbs"]["video"])
+        await self.raw("PUT", "/api/thumbs/video", png.read_bytes())  # a new one replaces the old copy
+        await self.app.user_options(42)
+        self.assertEqual(len(list((self.app.settings.data_dir / "thumbs").glob("default-video-*.jpg"))), 1)
+        for data, error in ((b"", "No picture"), (b"GIF89a....", "not a picture"), (b"\x89PNG\r\n\x1a\nbroken", "not a picture"),
+                            (b"\x89PNG\r\n\x1a\n" + b"\0" * (8 * 1024 * 1024), "too large")):
+            self.assertIn(error, (await self.raw("PUT", "/api/thumbs/document", data, status=400))["error"])
+        await self.raw("PUT", "/api/thumbs/audio", png.read_bytes(), status=404)
+        await self.app.store.set("thumb:5", "x")
+        self.assertEqual((await self.call("GET", "/api/thumbs"))["own"], 1)
+        original = self.app.store.set
+
+        async def down(*args):
+            raise sqlite3.OperationalError("disk I/O error")
+        self.app.store.set = down
+        try:
+            self.assertIn("Nothing was changed", (await self.raw("PUT", "/api/thumbs/document", png.read_bytes(),
+                                                                 status=503))["error"])
+        finally:
+            self.app.store.set = original
+        self.assertFalse((await self.call("GET", "/api/thumbs"))["thumbs"]["document"]["set"])
+        r = await self.call("DELETE", "/api/thumbs/video")
+        self.assertFalse(r["thumbs"]["video"]["set"])
+        self.assertEqual((await self.call("DELETE", "/api/thumbs/video", status=404))["error"], "There is none.")
+        await self.call("GET", "/api/thumbs/video.jpg", status=404)
+        self.assertEqual(list((self.app.settings.data_dir / "thumbs").glob("default-video-*.jpg")), [])
+        self.assertEqual((await self.app.user_options(42))["default_thumbs"]["video"], "")
 
     async def test_library_changes(self):
         await self.login()

@@ -12,7 +12,8 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/health` | no sign-in | `status`: `ok` or `starting`; `database`: `loading`, `ok` or `damaged` (always 200) |
 | GET | `/api/status` | | `runs`, `finished`, `slots`, `system` |
 | GET | `/api/stream` | | the same as server-sent events, whenever it changes |
-| POST | `/api/submit` | `name`, `text`, `quality`, `force` | `id`, `total`, `problems` |
+| POST | `/api/submit/check` | `text`, `name`, `kind` | what `submit` would queue; writes nothing (below) |
+| POST | `/api/submit` | `text`, `name`, `kind`, `quality`, `force` | `id`, `ids`, `total`, `unique`, `batches`, `problems`, `duplicates` |
 | POST | `/api/runs/{id}/cancel` | | `cancelled` |
 | POST | `/api/jobs/{id}/cancel` | | |
 | GET | `/api/batches` | `?q=&order=name\|new\|size&offset=&limit=` (≤ 100) | `batches`, `total`, `totals` |
@@ -42,6 +43,31 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | DELETE | `/api/keys/{id}` | | |
 | GET | `/api/apibatches` | `?limit=` (≤ 100) | `batches`: the newest batches from programs, every key |
 | POST | `/api/apibatches/{id}/cancel` | | `cancelled`, `batch` |
+| GET | `/api/thumbs` | | `thumbs` (`video`, `document`: `set`, `width`, `height`, `size`, `updated`), `own`, `owner_has_own` |
+| GET | `/api/thumbs/{kind}.jpg` | | the default thumbnail (404 when none) |
+| PUT | `/api/thumbs/{kind}` | the picture itself (jpg, png, webp; ≤ 8 MB) | the same as `GET /api/thumbs` |
+| DELETE | `/api/thumbs/{kind}` | | the same as `GET /api/thumbs` (404 when none) |
+
+## New batch
+
+`text` is the content of a batch file (format: [BATCH_FILES.md](BATCH_FILES.md)), at most
+`MAX_BATCH_FILE_MB`. `name` is the batch of lines without a `[[batch name]]` of their own;
+empty means *Links YYYY-MM-DD* in `TIMEZONE`. `kind: "json"` insists on JSON (a `.json`
+file); otherwise JSON is tried when the text starts with `{` or `[` (not `[[`).
+
+`/api/submit/check` answers `files`, `unique` (files to download), `shared` (links in more
+than one batch), `duplicates` (left out), `default_name`, `format` (`txt`/`json`),
+`batch_count`, `batches` (`name`, `files`; first 200), `problem_count`, `problems`
+(`line`, `where`, `text`, `reason`; first 100), `max_mb` and `max_items`.
+
+`/api/submit` starts one batch per name, all or nothing: a locked batch refuses the whole
+file. `id` is the first of `ids`; `problems` are the first 20 as text. A file that is in
+two batches is downloaded once. 400: no text, too big, not JSON (`kind: "json"`), no links,
+unknown quality, a locked batch.
+
+Thumbnails: `kind` is `video` (videos and audio) or `document`. They are used for users
+without a `/thumb` of their own; `own` counts those who have one. 503 if the database did
+not answer (nothing was changed).
 
 Times in answers are Unix seconds (UTC). The dashboard formats them in the bot's
 `TIMEZONE`, which `/api/system` names in `clock`: `zone`, `label` (`IST`), `offset`
@@ -141,7 +167,7 @@ answer: they can carry tokens.
 | Field | Default | |
 |---|---|---|
 | `name` | required | the batch name. The name of a batch in the library adds to it (a locked one: 409) |
-| `text` | one of the two | a whole batch file, read exactly as from Telegram or the dashboard: lines `Title: https://…` or JSON. At most `MAX_BATCH_FILE_MB` |
+| `text` | one of the two | a whole batch file, read exactly as from Telegram or the dashboard: lines `Title: https://…` or JSON ([BATCH_FILES.md](BATCH_FILES.md)). At most `MAX_BATCH_FILE_MB`. One request is one batch: a text with several (`[[name]]` lines, JSON `"batch"` entries) is refused with 422 and their `batches`; send one request each |
 | `format` | detected | `"txt"` or `"json"`, for `text` |
 | `links` | one of the two | a list of 1 to `MAX_BATCH_ITEMS` entries: `"https://…"`, `"Title: https://…"` or `{"url": …, "title": …}` |
 | `quality` | `"720"` | `360`, `480`, `720`, `1080`, `best`, `audio` (`"1080p"` and numbers work too). Fixed, so a program gets the same result whoever it acts for |
@@ -199,7 +225,7 @@ Every answer is `{"ok": true, …}` or `{"ok": false, "error": "text for people"
 | 404 | no such batch (or another key's), unknown path, or `API_ENABLED=false` |
 | 409 | the batch in the library is locked, the batch is over already, or paused |
 | 413 | too large (`MAX_BATCH_FILE_MB`, 8 MB per request) |
-| 422 | no usable link |
+| 422 | no usable link, or a `text` with several batches |
 | 429 | too many requests, too many wrong keys, or too much open work: always with `Retry-After` |
 | 503 | the bot is starting (`Retry-After: 5`), restarting, or its library file is still loading (`Retry-After: 30`) |
 

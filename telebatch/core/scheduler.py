@@ -153,9 +153,31 @@ class Scheduler:
     async def submit(self, user_id: int, name: str, items: list[Item], quality: str = "720",
                      force: bool = False, tag: str = "") -> Run:
         """`tag` marks every job (and the run) as part of one API batch."""
-        batch_id = await self.store.batch_for(name)
-        jobs = [self.make_job(user_id, batch_id, name, item, quality, force, tag) for item in items]
-        return await self._publish(user_id, batch_id, name, jobs, save=True, tag=tag)
+        return (await self._submit(user_id, [(name, items)], quality, force, tag))[0]
+
+    async def submit_many(self, user_id: int, groups: list[tuple[str, list[Item]]], quality: str = "720",
+                          force: bool = False) -> list[Run]:
+        """Several batches from one file (ParsedBatch.groups()): one Run each.
+        All or nothing: if one of the batches is locked, none is queued. A
+        file listed in two batches is fetched once and ends up in both."""
+        return await self._submit(user_id, [(name, list(items)) for name, items in groups if items], quality, force)
+
+    async def _submit(self, user_id: int, groups: list[tuple[str, list[Item]]], quality: str,
+                      force: bool, tag: str = "") -> list[Run]:
+        if self._stopping:
+            raise JobError("the bot is restarting; try again in a minute")
+        if not groups:
+            return []
+        ids = await self.store.batches_for([name for name, _ in groups])  # one transaction
+        runs: dict[str, tuple[Run, list[Job]]] = {}  # two names of one batch ("A", "a"): one run
+        seq = 0
+        for (name, items), batch_id in zip(groups, ids, strict=True):
+            run, jobs = runs.setdefault(batch_id, (Run(user_id=user_id, batch_id=batch_id, name=name, tag=tag), []))
+            for item in items:
+                job = self.make_job(user_id, batch_id, run.name, item, quality, force, tag)
+                job.seq, seq = seq, seq + 1  # the place in the file, kept through a restart
+                jobs.append(job)
+        return await self._launch(list(runs.values()), save=True)
 
     async def resume(self) -> list[Run]:
         """Continue what the last run left. Jobs that killed the process
@@ -172,11 +194,10 @@ class Scheduler:
             await self.store.job_failed(job)
         # By tag as well: two API batches into one library batch stay two runs.
         grouped: dict[tuple[int, str, str], list[Job]] = {}
-        for job in jobs:
+        for job in jobs:  # in the order they were submitted (queue_load)
             grouped.setdefault((job.user_id, job.batch_id, job.tag), []).append(job)
-        runs = []
-        for (user_id, batch_id, tag), group in grouped.items():
-            runs.append(await self._publish(user_id, batch_id, group[0].batch_name, group, save=False, tag=tag))
+        runs = await self._launch([(Run(user_id=user_id, batch_id=batch_id, name=group[0].batch_name, tag=tag), group)
+                                   for (user_id, batch_id, tag), group in grouped.items()], save=False)
         if jobs or hopeless:
             LOG.info("Resumed %d job(s), gave up on %d", len(jobs), len(hopeless))
         return runs
@@ -193,27 +214,48 @@ class Scheduler:
                 continue
             job.tag = ""  # a retry is a new batch: it must not count toward the old API batch again
             grouped.setdefault((job.user_id, job.batch_id, job.batch_name), []).append(job)
-        runs = [await self._publish(uid, bid, name, jobs, save=True)
-                for (uid, bid, name), jobs in grouped.items()]
+        runs = await self._launch([(Run(user_id=uid, batch_id=bid, name=name), jobs)
+                                   for (uid, bid, name), jobs in grouped.items()], save=True)
         # Only now, when they are safely queued again.
         await self.store.resolve_failures([row["id"] for row in rows])
         return runs
 
-    async def _publish(self, user_id: int, batch_id: str, name: str, jobs: list[Job], save: bool,
-                       tag: str = "") -> Run:
+    async def _launch(self, pairs: list[tuple[Run, list[Job]]], save: bool) -> list[Run]:
+        """Make runs live. `save`: write all their jobs first, in one go."""
+        if not pairs:
+            return []
         if self._stopping:
             raise JobError("the bot is restarting; try again in a minute")
-        run = Run(user_id=user_id, batch_id=batch_id, name=name, tag=tag)
         if save:
-            await self.store.queue_add(jobs)  # first on disk, then in memory
+            await self.store.queue_add([job for _, jobs in pairs for job in jobs])  # first on disk, then in memory
+        per_user: dict[int, list[tuple[Run, list[Job]]]] = {}
+        for run, jobs in pairs:
+            self._register(run, jobs)
+            per_user.setdefault(run.user_id, []).append((run, jobs))
+        for mine in per_user.values():  # a user's batches one after the other, users side by side
+            self._spawn_admit(mine)
+        return [run for run, _ in pairs]
+
+    def _register(self, run: Run, jobs: list[Job]) -> None:
         for job in jobs:
             job.run = run
             run.jobs[job.id] = job
         self.runs[run.id] = run
-        task = self._spawn(self._admit(run, jobs))
+
+    def _spawn_admit(self, pairs: list[tuple[Run, list[Job]]]) -> None:
+        """One task for these batches (of one user), one after the other:
+        parallel ones would interleave their chunks in the user's line."""
+        async def admit_all() -> None:
+            for run, jobs in pairs:
+                if self._stopping:
+                    return
+                try:
+                    await self._admit(run, jobs)
+                except Exception:  # the batches after it must still get their turn
+                    LOG.exception("Admitting %s failed", run.name)
+        task = self._spawn(admit_all())
         self._admitting.add(task)
         task.add_done_callback(self._admitting.discard)
-        return run
 
     async def _admit(self, run: Run, jobs: list[Job]) -> None:
         """Settle everything that is in the library already, queue the rest.

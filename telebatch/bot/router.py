@@ -11,18 +11,25 @@ declarations, so they can't get out of step.
 """
 from __future__ import annotations
 
+import html
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from html import escape
+from io import BytesIO
 from typing import Any
 
 from telebatch.bot.access import Level
 from telebatch.core.errors import JobError
 from telebatch.db.sqlite import NotReady
 from telebatch.db.store import StoreError
+from telebatch.utils.text import safe_name
 
 LOG = logging.getLogger("telebatch.bot")
+
+TEXT_LIMIT = 4096   # Telegram's limit for one message
+LONG_HEAD = 3500    # how much of a longer text is shown before the attachment
 
 Handler = Callable[..., Awaitable[Any]]
 
@@ -141,6 +148,43 @@ async def _try(say, text: str) -> None:
         LOG.warning("Could not answer: %s", e)
 
 
+def text_file(text: str, filename: str) -> BytesIO:
+    """Plain text as a .txt document to send."""
+    document = BytesIO(text.encode("utf-8", "replace"))
+    document.name = safe_name(filename.removesuffix(".txt"), limit=60) + ".txt"
+    return document
+
+
+def plain(text: str) -> str:
+    """The text of an HTML message, without its tags."""
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+def _balanced(head: str) -> str:
+    """Cut HTML stays valid: no half tag or entity at the end, open tags closed."""
+    head = re.sub(r"<[^>]*$|&[#\w]*$", "", head)
+    open_tags: list[str] = []
+    for match in re.finditer(r"<(/?)([a-z-]+)[^>]*>", head):
+        if not match.group(1):
+            open_tags.append(match.group(2))
+        elif open_tags and open_tags[-1] == match.group(2):
+            open_tags.pop()
+    return head + "".join(f"</{tag}>" for tag in reversed(open_tags))
+
+
+async def send_long(message, text: str, filename: str = "message.txt", reply_markup=None):
+    """Answer with text of any length: one message when it fits Telegram's
+    4096 characters, else its beginning (cut at a line break) and the whole
+    text as a .txt document. Never a paste site: the text stays in the chat."""
+    if len(text) <= TEXT_LIMIT:
+        return await message.reply_text(text, reply_markup=reply_markup)
+    cut = text.rfind("\n", 0, LONG_HEAD)
+    head = _balanced(text[: cut if cut > LONG_HEAD // 2 else LONG_HEAD].rstrip())
+    note = await message.reply_text(f"{head}\n\n… the full text is attached.", reply_markup=reply_markup)
+    await message.reply_document(text_file(plain(text), filename))
+    return note
+
+
 def no_access(user_id: int) -> str:
     return (f"🔒 This is a private bot.\n\nYour id is <code>{user_id}</code>. "
             f"Ask the owner to add you with <code>/allow {user_id}</code>.")
@@ -148,7 +192,8 @@ def no_access(user_id: int) -> str:
 
 def help_text(level: Level) -> str:
     groups = [("Everyday", Level.USER), ("Administration", Level.SUDO), ("Owner", Level.OWNER)]
-    lines = ["<b>Send a .txt or .json batch file, or just paste links.</b>"]
+    lines = ["<b>Send a .txt or .json batch file, or just paste links.</b>",
+             "A line <code>[[Batch name]]</code> puts the lines below it into that batch: one file, several batches."]
     for title, wanted in groups:
         if level < wanted:
             continue

@@ -25,7 +25,12 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   `web=False` keeps a setting off the dashboard (then only `/control` shows it).
 - Bot commands live in `bot/*.py` with `@command` / `@button`; a new module must be
   imported in `bot/client.py` (that import registers it). Button data ≤ 64 bytes, no state.
-- Bot texts are HTML: escape everything. Dashboard: `esc()` everything.
+- Bot texts are HTML: escape everything. Dashboard: `esc()` everything. A reply that can
+  be longer than a message goes through `router.send_long` (head + the full text as .txt).
+- Batch files are read only by `core/batchfile.parse_batch` (in a thread) and started only
+  through `Scheduler.submit_many` (all batches of a file at once); an `/api/v1` request is
+  one batch (`ApiBatches.submit` → `Scheduler.submit` with its tag). A link in several
+  batches stays one job per batch; the scheduler fetches it once. Format: docs/BATCH_FILES.md.
 - Variables (`core/variables.py`, docs/VARIABLES.md): a link's `{{NAME}}` is filled in only
   in `Scheduler._fetch` into `FetchContext.url`; `job.url`, the queue, failures and the
   library keep the placeholder. Never log, return or store a value: panels get

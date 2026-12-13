@@ -61,6 +61,14 @@ def _like(text: str) -> str:
     return f"%{escaped}%"
 
 
+def _prefix_range(prefix: str) -> tuple[str, str]:
+    """The kv ids that start with `prefix` (exactly, case included), as an
+    index range: not LIKE, where '_' is a wildcard and case is ignored."""
+    if not prefix:
+        raise ValueError("a prefix is needed")
+    return prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
 def _fts_query(text: str) -> str:
     words = [w.replace('"', "") for w in text.split()]
     return " ".join(f'"{w}"*' for w in words if w)
@@ -92,6 +100,23 @@ def _link(c: sqlite3.Connection, job: Job, now: float) -> None:
 _API_COUNTERS = {Outcome.UPLOADED: "uploaded", Outcome.EXISTING: "existing",
                  Outcome.FAILED: "failed", Outcome.CANCELLED: "cancelled"}
 _OUTCOMES = frozenset(o.value for o in Outcome)
+
+
+def _in_file_order(rows: list[dict]) -> list[dict]:
+    """Saved queue rows in the order they were submitted. The batches of one
+    file are saved together (the same `since`): their jobs' `seq` keeps the
+    order of the file. Rows whose payload can't be read are left out."""
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        try:
+            row["data"] = json.loads(row["payload"])
+            seq = int(row["data"].get("seq") or 0)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        row["seq"] = seq
+        groups.setdefault((row["user_id"], row["batch_id"]), []).append(row)
+    ordered = sorted(groups.values(), key=lambda g: (g[0]["since"], min(r["seq"] for r in g), g[0]["batch_id"]))
+    return [row for group in ordered for row in sorted(group, key=lambda r: (r["seq"], r["position"]))]
 
 
 def _event(c: sqlite3.Connection, job: Job, outcome: Outcome, reason: str, now: float) -> None:
@@ -271,8 +296,9 @@ class Store:
                       "WHERE state = 'running' AND owner != ?", (time.time(), me))
             # Batches in the order they came, files in their own order.
             rows = [dict(r) for r in c.execute(
-                "SELECT q.* FROM queue q JOIN (SELECT user_id, batch_id, MIN(updated_at) AS since FROM queue "
-                "WHERE owner != ? GROUP BY user_id, batch_id) g ON g.user_id = q.user_id AND g.batch_id = q.batch_id "
+                "SELECT q.*, g.since AS since FROM queue q JOIN (SELECT user_id, batch_id, MIN(updated_at) AS since "
+                "FROM queue WHERE owner != ? GROUP BY user_id, batch_id) g "
+                "ON g.user_id = q.user_id AND g.batch_id = q.batch_id "
                 "WHERE q.owner != ? ORDER BY g.since, q.batch_id, q.position", (me, me))]
             # Claimed with updated_at left alone: the batch order survives
             # another restart (the remote takes an equal timestamp).
@@ -280,12 +306,11 @@ class Store:
             return rows
         resume: list[Job] = []
         give_up: list[Job] = []
-        for row in await self._write(work):
+        for row in _in_file_order(await self._write(work)):
             try:
                 job = Job.restore(id=row["id"], user_id=row["user_id"], batch_id=row["batch_id"],
-                                  batch_name=row["batch_name"], payload=json.loads(row["payload"]),
-                                  crashes=row["crashes"])
-            except (ValueError, KeyError):
+                                  batch_name=row["batch_name"], payload=row["data"], crashes=row["crashes"])
+            except (ValueError, KeyError, TypeError):
                 continue
             (give_up if job.crashes > max_crashes else resume).append(job)
         return resume, give_up
@@ -296,22 +321,31 @@ class Store:
     # ── batches ─────────────────────────────────────────────────────
     async def batch_for(self, name: str) -> str:
         """The id of the batch with this name, created if needed."""
+        return (await self.batches_for([name]))[0]
+
+    async def batches_for(self, names: list[str]) -> list[str]:
+        """The ids of these batches, in order, the missing ones created. One
+        transaction: if any of them is locked, nothing is created at all."""
         now = time.time()
 
-        def work(c: sqlite3.Connection) -> str:
-            row = c.execute("SELECT id, locked FROM batches WHERE name = ? COLLATE NOCASE AND deleted = 0 "
-                            "ORDER BY created_at LIMIT 1", (name,)).fetchone()
-            if row:
-                if row["locked"]:
-                    raise StoreError(f"The batch “{name}” is locked.")
-                return row["id"]
-            batch_id = uuid.uuid4().hex[:16]
-            c.execute("INSERT INTO batches (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                      (batch_id, name, now, now))
-            return batch_id
-        batch_id = await self._write(work)
+        def work(c: sqlite3.Connection) -> list[str]:
+            ids = []
+            for name in names:
+                row = c.execute("SELECT id, locked FROM batches WHERE name = ? COLLATE NOCASE AND deleted = 0 "
+                                "ORDER BY created_at LIMIT 1", (name,)).fetchone()
+                if row:
+                    if row["locked"]:
+                        raise StoreError(f"The batch “{name}” is locked.")  # rolls the others back
+                    ids.append(row["id"])
+                    continue
+                batch_id = uuid.uuid4().hex[:16]
+                c.execute("INSERT INTO batches (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                          (batch_id, name, now, now))
+                ids.append(batch_id)
+            return ids
+        ids = await self._write(work)
         self._totals.clear()
-        return batch_id
+        return ids
 
     async def batch(self, batch_id: str) -> dict | None:
         return await self.db.row(
@@ -548,11 +582,8 @@ class Store:
         Straight from SQLite each time, not the cache: after a pull or a
         restore this is what is really there. A row that is not JSON, or
         holds null, is left out; the rest still load."""
-        if not prefix:
-            raise ValueError("a prefix is needed")
-        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)  # an index range, not LIKE ('_' is a wildcard there)
         rows = await self.db.rows("SELECT id, value FROM kv WHERE id >= ? AND id < ? AND deleted = 0",
-                                  (prefix, upper))
+                                  _prefix_range(prefix))
         out: dict[str, Any] = {}
         for row in rows:
             try:
@@ -562,6 +593,13 @@ class Store:
             if value is not None:
                 out[row["id"][len(prefix):] if strip else row["id"]] = value
         return out
+
+    async def kv_ids(self, prefix: str, limit: int = 1000) -> list[str]:
+        """The live keys that start with `prefix`, without their values
+        (items() reads the values as well)."""
+        return [r["id"] for r in await self.db.rows(
+            "SELECT id FROM kv WHERE id >= ? AND id < ? AND deleted = 0 ORDER BY id LIMIT ?",
+            (*_prefix_range(prefix), limit))]
 
     # ── the library file: state, rescue journal ────────────────────
     async def meta_get(self, key: str) -> str:

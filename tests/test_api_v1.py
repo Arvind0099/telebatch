@@ -289,9 +289,16 @@ class ApiTest(CoreTest):
                 ({"name": "x", "links": [a], "force": "yes"}, 400, "true or false"),
                 ({"name": "x", "links": ["no link here"]}, 422, "No usable link"),
                 ({"name": "x", "text": "no links here"}, 422, "No usable link"),
+                ({"name": "x", "text": f"[[A]]\n{a}\n[[B]]\nb: {a}"}, 422, "one request per batch"),
+                ({"name": "x", "text": f"[[A]]\n{a}\n[[B]]\nb: {a}", "check": True}, 422, "one request per batch"),
                 ({"name": "x", "text": "x" * (4 * 1024 * 1024 + 1)}, 413, "at most 4 MB")):
             answer = await self.v1("POST", "/api/v1/batches", key, body, status=status)
             self.assertIn(why, answer["error"], body if len(str(body)) < 300 else why)
+        several = await self.v1("POST", "/api/v1/batches", key, {"name": "x", "text": f"[[A]]\n{a}\n[[B]]\n{a}"},
+                                status=422)
+        self.assertEqual(several["batches"], ["A", "B"])
+        one = await self.v1("POST", "/api/v1/batches", key, {"name": "x", "text": f"[[A]]\n{a}", "check": True})
+        self.assertEqual(one["total"], 1, "one [[batch]] is the request's own batch")
         empty = await self.v1("POST", "/api/v1/batches", key, {"name": "x", "links": ["nope"]}, status=422)
         self.assertEqual((empty["problems"], empty["duplicates"]), (["entry 1: not a valid link"], 0))
         await self.v1("POST", "/api/v1/batches", key, {"name": "x", "links": [a]}, status=400,

@@ -163,15 +163,144 @@ export function mount(page) {
   };
 
   async function add() {
-    const form = await ask({title: 'New batch', confirm: 'Start', html: `
-      <label class="label" for="bn">Name</label><input class="field" id="bn" name="name" placeholder="Physics, unit 3" maxlength="120">
-      <label class="label" for="bt">Links, one per line</label><textarea class="field area" id="bt" name="text" rows="8" placeholder="Title: https://example.com/file.pdf"></textarea>
-      <label class="label" for="bq">Quality</label><select class="field" id="bq" name="quality">${['360', '480', '720', '1080', 'best', 'audio'].map(q => `<option value="${q}" ${q === '720' ? 'selected' : ''}>${q === 'best' ? 'Best' : q === 'audio' ? 'Audio only' : q + 'p'}</option>`).join('')}</select>
-      <label class="check"><input type="checkbox" name="force"> Download again even if a file is in the library</label>`});
-    if (!form) return;
-    const r = await api('/api/submit', {method: 'POST', body: {name: form.elements.name.value, text: form.elements.text.value, quality: form.elements.quality.value, force: form.elements.force.checked}});
-    toast(`${r.total} file(s) queued` + (r.problems.length ? `, ${r.problems.length} line(s) skipped` : ''), 'ok');
+    const done = ask({title: 'New batch', confirm: 'Start', html: newBatchForm()});
+    newBatch($('#dialog'));  // ask() has drawn the dialog already; wire it before waiting
+    await done;
   }
 
   return () => { document.removeEventListener('visibilitychange', visible); clearTimeout(timer); if (source) source.close(); page.onclick = null; };
+}
+
+/* ── New batch: a file (chosen, dropped or pasted), checked as you type ── */
+const QUALITIES = [['360', '360p'], ['480', '480p'], ['720', '720p'], ['1080', '1080p'], ['best', 'Best'], ['audio', 'Audio']];
+const QUALITY_KEY = 'tb.quality';
+const SHOWN_PROBLEMS = 6;
+const storedQuality = () => { try { return localStorage.getItem(QUALITY_KEY) || '720'; } catch (e) { return '720'; } };
+const plural = (n, one, many = one + 's') => `${Number(n).toLocaleString()} ${n === 1 ? one : many}`;
+const cut = (s, n) => (s = String(s ?? '')).length > n ? s.slice(0, n - 1) + '…' : s;
+
+function newBatchForm() {
+  const picked = QUALITIES.some(([q]) => q === storedQuality()) ? storedQuality() : '720';
+  return `<div class="nb">
+    <label class="drop" id="nbDrop" tabindex="0">
+      <input type="file" id="nbFile" accept=".txt,.json,text/plain,application/json" hidden>
+      <span class="gl">${icon('upload')}</span>
+      <span class="grow"><b class="block clip" id="nbFileName">Choose a .txt or .json file</b><span class="sub">or drop it here, or paste the lines below</span></span>
+    </label>
+    <label class="label" for="nbText">Lines of the batch</label>
+    <textarea class="field area" id="nbText" name="text" rows="8" spellcheck="false" autocomplete="off" placeholder="Class 1: https://…&#10;Class 2: https://…"></textarea>
+    <label class="label" for="nbName">Name</label>
+    <input class="field" id="nbName" name="name" maxlength="120" autocomplete="off" placeholder="For lines without a [[batch name]] of their own">
+    <div class="label" id="nbQ">Quality</div>
+    <div class="qpick" role="radiogroup" aria-labelledby="nbQ">${QUALITIES.map(([q, label]) =>
+      `<label><input type="radio" name="quality" value="${q}" ${q === picked ? 'checked' : ''}><span>${label}</span></label>`).join('')}</div>
+    <label class="check"><input type="checkbox" name="force"> Download again even if a file is in the library</label>
+    <div class="nbcheck" id="nbCheck" role="status" aria-live="polite"></div>
+    <details class="help"><summary>Several batches in one file</summary>
+      <p class="sub">A <code>[[Batch name]]</code> line puts the lines below it into that batch; written in front of a line, it is for that line only. Lines without one go to the batch named above. Every batch is numbered from 1. A link in two batches is downloaded once and added to both.</p>
+      <pre class="code">Intro: https://example.com/intro.mp4
+[[Polity]]
+Class 1: https://example.com/p1.mp4
+Class 2: https://example.com/p2.mp4
+[[History]] Class 1: https://example.com/h1.mp4</pre>
+      <p class="sub">JSON works too: a batch is an object of titles and links.</p>
+      <pre class="code">{"Polity": {"Class 1": "https://example.com/p1.mp4"},
+ "History": {"Class 1": "https://example.com/h1.mp4"},
+ "Notes": "https://example.com/notes.pdf"}</pre>
+    </details></div>`;
+}
+
+function newBatch(dlg) {
+  const form = $('form', dlg), start = $('button[value=yes]', dlg);
+  const drop = $('#nbDrop', dlg), input = $('#nbFile', dlg), fileName = $('#nbFileName', dlg);
+  const area = $('#nbText', dlg), name = $('#nbName', dlg), panel = $('#nbCheck', dlg);
+  let kind = '', auto = '', maxMb = 4, asked = 0, timer = 0, checked = null;
+  start.disabled = true;
+  setTimeout(() => area.focus());
+
+  const say = html => { panel.innerHTML = html; panel.classList.remove('busy'); panel.removeAttribute('aria-busy'); };
+  function schedule() {
+    checked = null; start.disabled = true; asked++;
+    clearTimeout(timer);
+    // The last answer stays (dimmed) until the new one is in: the dialog must not jump while you type.
+    if (panel.innerHTML.trim()) { panel.classList.add('busy'); panel.setAttribute('aria-busy', 'true'); }
+    else if (area.value.trim()) say('<span class="spin"></span> Reading…');
+    timer = setTimeout(check, 350);
+  }
+  async function check() {
+    const mine = ++asked, text = area.value;
+    try {
+      const r = await api('/api/submit/check', {method: 'POST', body: {text, name: name.value, kind}});
+      if (mine !== asked) return;  // the text changed meanwhile: a newer answer is coming
+      maxMb = r.max_mb || maxMb;
+      show(r, text);
+      if (r.files > 0) { checked = {text, name: name.value, kind}; start.disabled = false; }
+    } catch (e) {
+      if (mine === asked) say(`<div class="bad">${esc(e.message)}</div>`);
+    }
+  }
+  function show(r, text) {
+    if (!text.trim()) {
+      say(`<div class="sub">Choose a file or paste the lines. Lines without a [[batch name]] go to “${esc(r.default_name)}”.</div>`);
+      return;
+    }
+    const out = [];
+    if (!r.files) out.push('<b>No links found.</b> Write one per line: <code>Title: https://link</code>');
+    else if (r.batch_count === 1) out.push(`<b>${plural(r.files, 'file')}</b> → <b>${esc(r.batches[0].name)}</b>`);
+    else {
+      out.push(`<b>${plural(r.files, 'file')}</b> in <b>${r.batch_count.toLocaleString()} batches</b>`);
+      out.push(`<ul class="nbl">${r.batches.map(b => `<li><span class="clip">${esc(b.name)}</span><b>${b.files.toLocaleString()}</b></li>`).join('')}${
+        r.batch_count > r.batches.length ? `<li class="sub">…and ${(r.batch_count - r.batches.length).toLocaleString()} more</li>` : ''}</ul>`);
+    }
+    if (r.shared) out.push(`<div class="sub">♻️ ${plural(r.shared, 'link is', 'links are')} in more than one batch: downloaded once, added to each (${plural(r.unique, 'file')} to fetch).</div>`);
+    if (r.duplicates) out.push(`<div class="sub">${plural(r.duplicates, 'repeated link')} left out.</div>`);
+    if (r.problem_count) {
+      out.push(`<div class="warn">${plural(r.problem_count, 'line')} skipped:</div><ul class="nbl probs">${r.problems.slice(0, SHOWN_PROBLEMS).map(p =>
+        `<li><span class="mono">${esc(p.where)}</span><span class="grow">${esc(p.reason)}${p.text ? ` <span class="sub">${esc(cut(p.text, 70))}</span>` : ''}</span></li>`).join('')}${
+        r.problem_count > SHOWN_PROBLEMS ? `<li class="sub">…and ${(r.problem_count - SHOWN_PROBLEMS).toLocaleString()} more</li>` : ''}</ul>`);
+    }
+    say(out.join(''));
+  }
+  async function take(file) {
+    if (!file) return;
+    if (file.size > maxMb * 1024 * 1024) { toast(`That file is too big: at most ${maxMb} MB.`, 'bad'); return; }
+    try { area.value = await file.text(); } catch (e) { toast('That file could not be read.', 'bad'); return; }
+    kind = /\.json$/i.test(file.name) ? 'json' : '';
+    fileName.textContent = file.name;
+    const stem = file.name.replace(/\.(txt|json)$/i, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!name.value.trim() || name.value === auto) name.value = auto = stem;  // a typed name stays
+    schedule();
+  }
+
+  input.onchange = () => { take(input.files[0]); input.value = ''; };
+  drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } };
+  // The whole dialog (its backdrop too) takes a dropped file: a miss would
+  // open the file in this tab and leave the dashboard.
+  const over = e => { e.preventDefault(); drop.classList.add('over'); };
+  const leave = e => { if (!form.contains(e.relatedTarget)) drop.classList.remove('over'); };
+  const dropped = e => { e.preventDefault(); drop.classList.remove('over'); take(e.dataTransfer && e.dataTransfer.files[0]); };
+  dlg.addEventListener('dragover', over);
+  dlg.addEventListener('dragleave', leave);
+  dlg.addEventListener('drop', dropped);
+  area.oninput = () => { if (kind && !/^\s*(\{|\[(?!\[))/.test(area.value)) kind = ''; schedule(); };
+  name.oninput = schedule;
+  form.onchange = e => {
+    if (e.target.name === 'quality') { try { localStorage.setItem(QUALITY_KEY, e.target.value); } catch (err) { /* private window */ } }
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();  // the dialog stays open until the batch is accepted
+    if (!checked || start.disabled || checked.text !== area.value || checked.name !== name.value) return;
+    start.disabled = true;
+    const quality = (form.elements.quality.value || '720');
+    try {
+      const r = await api('/api/submit', {method: 'POST', body: {...checked, quality, force: form.elements.force.checked}});
+      toast(`Started: ${plural(r.total, 'file')}` + (r.ids.length > 1 ? ` in ${r.ids.length} batches` : ''), 'ok');
+      dlg.close('yes');
+    } catch (err) { toast(err.message, 'bad'); start.disabled = false; }
+  };
+  dlg.addEventListener('close', () => {
+    clearTimeout(timer); asked++;  // an answer still on its way is dropped
+    dlg.removeEventListener('dragover', over); dlg.removeEventListener('dragleave', leave); dlg.removeEventListener('drop', dropped);
+  }, {once: true});
+  check();  // the limits and the default name
 }

@@ -66,12 +66,14 @@ const PATHS = {
 };
 export const icon = name => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name] || ''}</svg>`;
 
-/* JSON in, JSON out. Errors carry the server's own message. */
-export async function api(url, {method = 'GET', body, signal} = {}) {
+/* JSON in, JSON out. Errors carry the server's own message. `raw` sends a
+   Blob or File as it is (a picture), instead of `body` as JSON. */
+export async function api(url, {method = 'GET', body, raw, signal} = {}) {
+  const type = raw ? {'Content-Type': raw.type || 'application/octet-stream'} : body ? {'Content-Type': 'application/json'} : {};
   const res = await fetch(url, {
     method, signal, credentials: 'same-origin',
-    headers: {'X-Requested-With': 'telebatch', ...(body ? {'Content-Type': 'application/json'} : {})},
-    body: body ? JSON.stringify(body) : undefined,
+    headers: {'X-Requested-With': 'telebatch', ...type},
+    body: raw || (body ? JSON.stringify(body) : undefined),
   });
   if (res.status === 401) { location.href = '/login'; throw new Error('Signed out'); }
   let data = null;

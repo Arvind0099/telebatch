@@ -29,6 +29,7 @@ from telebatch.db.store import Store, StoreError, restore_library
 from telebatch.db.sync import SyncEngine
 from telebatch.log import LogSystem
 from telebatch.sources import Registry
+from telebatch.storage import thumbs
 from telebatch.storage.local import LocalStorage
 from telebatch.storage.telegram import TelegramStorage
 from telebatch.utils import clock, masking
@@ -329,6 +330,7 @@ class App:
     # ── services used by the bot and the dashboard ──────────────────
     async def user_options(self, user_id: int) -> dict:
         options = {**DEFAULT_OPTIONS, **(await self.store.get(f"user:{user_id}", {})), "thumb": ""}
+        options["default_thumbs"] = {kind: str(await self.default_thumb(kind) or "") for kind in thumbs.KINDS}
         path = self.thumb_path(user_id)
         if not await asyncio.to_thread(path.exists):
             stored = await self.store.get(f"thumb:{user_id}")
@@ -338,6 +340,52 @@ class App:
             await asyncio.to_thread(path.write_bytes, base64.b64decode(stored))
         options["thumb"] = str(path)
         return options
+
+    # ── batch files ─────────────────────────────────────────────────
+    def file_key(self, url: str) -> str:
+        """Which file a link is, as the scheduler will see it: two lines of
+        a batch file with the same key are the same file."""
+        source = self.sources.best(url)
+        return source.file_id(url) if source else url
+
+    def default_name(self) -> str:
+        """The batch of pasted links without a name: today, in TIMEZONE."""
+        return clock.fmt(None, "Links %Y-%m-%d")
+
+    # ── default thumbnails (one per kind of file, for everybody) ────
+    async def default_thumb(self, kind: str) -> Path | None:
+        """The owner's thumbnail for this kind of file, or None. Stored in the
+        database; the file on disk is only a copy, written again if missing."""
+        record = await self.store.get(thumbs.key(kind))
+        if not record or not record.get("jpg"):
+            return None
+        path = thumbs.cache_path(self.settings.data_dir, kind, record)
+        if not await asyncio.to_thread(path.exists):
+            await in_thread(thumbs.write_copy, path, base64.b64decode(record["jpg"]))
+        return path
+
+    async def set_default_thumb(self, kind: str, data: bytes) -> dict:
+        record = await thumbs.convert(data, self.settings.data_dir / "thumbs")
+        await self.store.set(thumbs.key(kind), record)  # first in the database, then the copies on disk
+        await in_thread(thumbs.forget_copies, self.settings.data_dir, kind,
+                        thumbs.cache_path(self.settings.data_dir, kind, record))
+        LOG.info("Default %s thumbnail set (%dx%d, %d bytes)", kind, record["width"], record["height"], record["size"])
+        return await self.thumbs_info()
+
+    async def drop_default_thumb(self, kind: str) -> bool:
+        if not await self.store.get(thumbs.key(kind)):
+            return False
+        await self.store.unset(thumbs.key(kind))
+        await in_thread(thumbs.forget_copies, self.settings.data_dir, kind)
+        LOG.info("Default %s thumbnail removed", kind)
+        return True
+
+    async def thumbs_info(self) -> dict:
+        """What the dashboard shows: never the picture itself."""
+        own = [k for k in await self.store.kv_ids("thumb:") if not k.startswith(thumbs.PREFIX)]
+        owners = {f"thumb:{uid}" for uid in self.settings.owner_ids}
+        return {"thumbs": {kind: thumbs.describe(await self.store.get(thumbs.key(kind))) for kind in thumbs.KINDS},
+                "own": len(own), "owner_has_own": any(k in owners for k in own)}
 
     async def save_user_options(self, user_id: int, **changes) -> None:
         options = await self.store.get(f"user:{user_id}", {})

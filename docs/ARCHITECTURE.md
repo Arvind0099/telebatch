@@ -12,7 +12,7 @@ telebatch/
     models.py      Job, Run (a submitted batch), Progress, Outcome
     live.py        live settings: Setting, LiveSettings (registry + store), Runtime (what code reads)
     scheduler.py   decides what runs; every job ends exactly once
-    batchfile.py   parsing, pure functions
+    batchfile.py   parsing batch files (several batches, JSON), pure functions
     variables.py   {{NAME}} in links, headers for listed domains, values never shown
     errors.py      permanent or transient? what does the user read?
     apibatches.py  batches sent by programs (/api/v1): caps, state, the finished callback
@@ -32,8 +32,9 @@ telebatch/
 
 ## The life of a file
 
-1. `Scheduler.submit` writes the whole batch to the `queue` table, **then** keeps it
-   in memory.
+1. `Scheduler.submit_many` (a file of several batches; `submit` is one) finds or makes
+   every batch of the file in one transaction (a locked one: nothing at all), writes all
+   their jobs to the `queue` table in one go, **then** keeps them in memory.
 2. `_admit` asks the library in chunks (memory cache, then SQLite) and settles known
    files in one transaction. The rest goes into a line per user, per lane.
 3. The dispatcher gives a free download slot to the next user's next file. It never
@@ -80,6 +81,11 @@ them before `sync.ready`.
 | The claim on a file (`_active_files`) is kept until its upload is recorded | in between, a second batch would neither find it in the library nor see it running |
 | Every job has its own folder, removed when it ends | nothing to clean up by name |
 | `asyncio.timeout`, never `wait_for` | on Python 3.11 `wait_for` can swallow a cancel |
+| Batch files are read only by `core/batchfile.parse_batch`, in a thread | the bot and the dashboard can't disagree about a file; 5,000 lines must not stop the loop |
+| One transaction finds or makes every batch of a file | a locked batch must refuse the whole file, not leave half of it queued |
+| A link in two batches is two jobs, one per batch, never one job with a list | the scheduler fetches it once (`_active_files`) and links it into both |
+| The batches of one submission are admitted one after the other, by one task | parallel ones interleave their chunks in the user's line |
+| Every job carries `seq`, its place in the submission | batches saved together have the same `updated_at`; `seq` keeps the file order through a restart |
 | `in_thread` instead of `to_thread` where files are created | a cancelled `to_thread` keeps running behind your back |
 | No aggregate query over big tables while serving a request | lists read `batch_stats` |
 | Deleting is marking (`deleted = 1`) | an absent row says nothing; a marked one can be merged |

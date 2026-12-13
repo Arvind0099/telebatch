@@ -37,7 +37,7 @@ waits (`Database.OPEN_WAIT`, 25 s) and then raises `NotReady`: the dashboard ans
 | `batch_stats` | number of files per batch, kept by triggers | – |
 | `queue` | unfinished work; `owner` is the process that runs it | yes |
 | `failures` | what failed and why, newest 3,000 | yes |
-| `kv` | live settings (`setting:<key>`), users, thumbnails, cookies and variables (`secret:…`, never in a backup) | yes |
+| `kv` | live settings (`setting:<key>`), users, thumbnails (`thumb:<user>`, defaults `thumb:default:video` / `:document`), cookies and variables (`secret:…`, never in a backup) | yes |
 | `api_keys` | keys of the batch API: name, who it acts as, the key's SHA-256 (never the key) | yes, never in a backup |
 | `api_batches` | batches sent through the API, their counts and state; open ones plus the newest 500 finished | yes, never in a backup |
 | `events` | how every file ended, newest 5,000 | – |
@@ -50,6 +50,15 @@ Triggers fill `batch_stats`, `items_fts` and `outbox`, so no code path can forge
 variables, `secret:vars:<user id>` with a user's own) are synced to MongoDB but never
 go into a Telegram backup. On a new disk they come back only from MongoDB, so the
 variables are loaded after its first pull (`SyncEngine.ready`).
+
+A `queue` row's `payload` (JSON) holds what is needed to queue the job again, and `seq`:
+its place in the file it came with. The batches of one file are saved in one go (the same
+`updated_at`); after a restart they are resumed by their oldest row, then by `seq`, so a
+file of several batches continues in file order.
+
+A default thumbnail is `{"jpg": base64, "width", "height", "size", "updated"}`: a JPEG of
+at most 320 px, so it travels with the library (MongoDB, backups). The file in
+`data/thumbs/` is only a copy, written again when the disk was wiped.
 
 ### Live settings in `kv`
 

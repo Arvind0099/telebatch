@@ -6,19 +6,23 @@ Lists are paged in SQL; actions call the same functions as the bot commands.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import sqlite3
 import time
+from html import escape
 
 from aiohttp import web
 
 from telebatch.bot.views import QUALITIES
 from telebatch.core.apibatches import ApiError
-from telebatch.core.batchfile import batch_name, dump_batch, parse_batch
+from telebatch.core.batchfile import clean_name, dump_batch, parse_batch
 from telebatch.core.live import NOT_SAVED
 from telebatch.core.models import Job, Run, State
 from telebatch.core.variables import SHARED, NotSaved, VarExists
 from telebatch.db.store import StoreError
+from telebatch.storage import thumbs
 from telebatch.utils import clock
 from telebatch.utils.masking import mask
 from telebatch.utils.text import safe_name
@@ -26,6 +30,8 @@ from telebatch.utils.text import safe_name
 LOG = logging.getLogger("telebatch.web")
 
 QUEUE_PREVIEW = 40   # waiting jobs listed per batch; the rest is a number
+CHECK_PROBLEMS = 100  # skipped lines listed by /api/submit/check; the rest is a number
+CHECK_BATCHES = 200
 MAX_STREAMS = 25
 MAX_BULK = 1000
 
@@ -131,20 +137,85 @@ async def stream(request: web.Request) -> web.StreamResponse:
     return response
 
 
+async def read_limited(request: web.Request, limit: int, message: str) -> bytes:
+    """The request body, refused (StoreError) above `limit` bytes. Read here
+    and not through aiohttp's client_max_size, which is the same for every
+    route; nothing is kept beyond the limit."""
+    if (request.content_length or 0) > limit:
+        raise StoreError(message)
+    received, size = [], 0
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        size += len(chunk)
+        if size > limit:
+            raise StoreError(message)
+        received.append(chunk)
+    return b"".join(received)
+
+
+async def _parsed_request(request: web.Request, need_text: bool = True):
+    """(parsed, batch name, data) of a New batch request. The same reading
+    of a batch file as the bot's: core/batchfile.parse_batch."""
+    app = app_of(request)
+    megabytes = app.settings.max_batch_file_mb
+    too_much = f"That is too much at once: at most {megabytes} MB."
+    raw = await read_limited(request, megabytes * 1024 * 1024 * 2 + 64 * 1024, too_much)  # JSON escapes
+    # Decoding and reading a few megabytes takes a while: not on the loop.
+    return await asyncio.to_thread(_read_request, raw, need_text, megabytes, too_much, app.default_name(),
+                                   app.settings.max_batch_items, app.file_key)
+
+
+def _read_request(raw: bytes, need_text: bool, megabytes: int, too_much: str, default: str, limit: int, key):
+    try:
+        data = json.loads(raw or b"{}")
+    except (ValueError, UnicodeDecodeError):
+        raise StoreError("That request was not JSON.") from None
+    data = data if isinstance(data, dict) else {}
+    text = data.get("text")
+    if not isinstance(text, str) or not text.strip():
+        if need_text:
+            raise StoreError("Choose a .txt or .json file, or paste the lines.")
+        text = ""
+    if len(text.encode("utf-8", "replace")) > megabytes * 1024 * 1024:
+        raise StoreError(too_much)
+    name = clean_name(str(data.get("name") or "")) or default  # as typed; the dashboard fills it in
+    parsed = parse_batch(text, "", limit, name, key, "json" if data.get("kind") == "json" else "")
+    if parsed.error:
+        raise StoreError(parsed.error)  # a .json file that is none: nothing to show
+    return parsed, name, data
+
+
+def _summary(parsed, name: str) -> dict:
+    groups = parsed.groups()
+    return {"files": len(parsed.items), "unique": parsed.unique, "shared": parsed.shared,
+            "duplicates": parsed.duplicates, "default_name": name, "format": parsed.format,
+            "batch_count": len(groups), "batches": [{"name": n, "files": len(items)} for n, items in groups[:CHECK_BATCHES]]}
+
+
+async def check_submit(request: web.Request) -> web.Response:
+    """What /api/submit would queue, without queueing anything."""
+    app = app_of(request)
+    parsed, name, _ = await _parsed_request(request, need_text=False)
+    problems = [{"line": p.line, "where": p.where(), "text": p.text, "reason": p.reason}
+                for p in parsed.problems[:CHECK_PROBLEMS]]
+    return ok(**_summary(parsed, name), problem_count=len(parsed.problems), problems=problems,
+              max_mb=app.settings.max_batch_file_mb, max_items=app.settings.max_batch_items)
+
+
 async def submit(request: web.Request) -> web.Response:
-    app, data = app_of(request), await body(request)
-    parsed = await asyncio.to_thread(parse_batch, str(data.get("text") or ""), "", app.settings.max_batch_items)
+    app = app_of(request)
+    parsed, name, data = await _parsed_request(request)
     if not parsed.items:
         raise StoreError("No links found. Write one per line: Title: https://link")
     quality = str(data.get("quality") or "720")
     if quality not in QUALITIES:
         raise StoreError("Unknown quality.")
     owner = app.settings.owner_ids[0] if app.settings.owner_ids else 0
-    name = batch_name(str(data.get("name") or "")) if str(data.get("name") or "").strip() else clock.fmt(None, "Links %Y-%m-%d")
-    run = await app.scheduler.submit(owner, name, parsed.items, quality, bool(data.get("force")))
+    runs = await app.scheduler.submit_many(owner, parsed.groups(), quality, bool(data.get("force")))
     if app.client:
-        await app.announce(run, f"🚀 {run.total} file(s) queued from the dashboard…")
-    return ok(id=run.id, total=run.total, problems=parsed.problems[:20], duplicates=parsed.duplicates)
+        for run in runs:
+            await app.announce(run, f"🚀 {run.total} file(s) of <b>{escape(run.name)}</b> queued from the dashboard…")
+    return ok(id=runs[0].id, ids=[run.id for run in runs], total=sum(run.total for run in runs),
+              problems=[str(p) for p in parsed.problems[:20]], **_summary(parsed, name))
 
 
 async def cancel_run(request: web.Request) -> web.Response:
@@ -407,10 +478,55 @@ async def cancel_api_batch(request: web.Request) -> web.Response:
         return fail(e.message, e.status)
 
 
+# ── default thumbnails ──────────────────────────────────────────────
+def _thumb_kind(request: web.Request) -> str:
+    kind = request.match_info["kind"]
+    if kind not in thumbs.KINDS:
+        raise web.HTTPNotFound(reason="There are thumbnails for videos and for documents only.")
+    return kind
+
+
+async def thumbs_info(request: web.Request) -> web.Response:
+    return ok(**await app_of(request).thumbs_info())
+
+
+async def thumb_picture(request: web.Request) -> web.Response:
+    """Straight from the database: the copy on disk may be replaced right now."""
+    record = await app_of(request).store.get(thumbs.key(_thumb_kind(request)))
+    if not record or not record.get("jpg"):
+        return fail("There is none.", 404)
+    return web.Response(body=base64.b64decode(record["jpg"]), content_type="image/jpeg",
+                        headers={"Cache-Control": "no-cache"})
+
+
+async def set_thumb(request: web.Request) -> web.Response:
+    app, kind = app_of(request), _thumb_kind(request)
+    data = await read_limited(request, thumbs.MAX_BYTES, thumbs.TOO_LARGE)
+    try:
+        return ok(**await app.set_default_thumb(kind, data))
+    except sqlite3.Error:
+        return fail("The database did not answer. Nothing was changed.", 503)
+
+
+async def drop_thumb(request: web.Request) -> web.Response:
+    app, kind = app_of(request), _thumb_kind(request)
+    try:
+        if not await app.drop_default_thumb(kind):
+            return fail("There is none.", 404)
+    except sqlite3.Error:
+        return fail("The database did not answer. Nothing was changed.", 503)
+    return ok(**await app.thumbs_info())
+
+
 def register(r: web.UrlDispatcher) -> None:
     r.add_get("/api/status", status)
     r.add_get("/api/stream", stream)
     r.add_post("/api/submit", submit)
+    r.add_post("/api/submit/check", check_submit)
+    r.add_get("/api/thumbs", thumbs_info)
+    r.add_get("/api/thumbs/{kind}.jpg", thumb_picture)
+    r.add_put("/api/thumbs/{kind}", set_thumb)
+    r.add_delete("/api/thumbs/{kind}", drop_thumb)
     r.add_post("/api/runs/{id}/cancel", cancel_run)
     r.add_post("/api/jobs/{id}/cancel", cancel_job)
     r.add_get("/api/batches", batches)

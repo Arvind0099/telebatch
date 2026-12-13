@@ -1,9 +1,11 @@
 import asyncio
 import random
 import time
+from collections import Counter
 from types import SimpleNamespace
 
 from telebatch.app import App
+from telebatch.core.batchfile import parse_batch
 from telebatch.core.models import Item, Job, Lane, Outcome, State
 from tests.helpers import CoreTest, FakeSource, FakeStorage, links
 
@@ -309,6 +311,82 @@ class SchedulerTest(CoreTest):
             await core.store.update_batch(run.batch_id, locked=True)
             with self.assertRaisesRegex(ValueError, "locked"):
                 await core.scheduler.submit(1, "a", links("b"))
+
+    # ── several batches from one file ───────────────────────────────
+    async def test_one_file_several_batches_shared_file_fetched_once(self):
+        async with self.core(source=FakeSource(delay=0.02)) as core:
+            parsed = parse_batch("[[A]]\nA1: http://x/a1\nShared: http://x/s?token=1\n[[B]]\nShared too: http://x/s?token=2\n"
+                                 "B2: http://x/b2\n[[C]]\nS: http://x/s\n", key=core.source.file_id)
+            runs = await core.scheduler.submit_many(7, [*parsed.groups(), ("Empty", [])])
+            self.assertEqual([(r.name, r.total) for r in runs], [("A", 2), ("B", 2), ("C", 1)], "no run for nothing")
+            await core.idle()
+            self.assertEqual(sum(n for url, n in core.source.calls.items() if "/s" in url), 1, "one download")
+            together = sum((r.counts for r in runs), Counter())
+            self.assertEqual(together, {Outcome.UPLOADED: 3, Outcome.EXISTING: 2})
+            for run in runs:
+                self.assertEqual(run.counts[Outcome.UPLOADED] + run.counts[Outcome.EXISTING], run.total)
+            page, _ = await core.store.batches_page(order="name")
+            self.assertEqual([(p["name"], p["items"]) for p in page], [("A", 2), ("B", 2), ("C", 1)])
+            self.assertEqual((await core.store.batches_page("Empty"))[1], 0, "an empty group makes no batch")
+            b = next(p for p in page if p["name"] == "B")
+            items, _ = await core.store.items_page(b["id"])
+            self.assertEqual([(i["position"], i["title"]) for i in items], [(1, "Shared too"), (2, "B2")])
+            await self.assert_nothing_left(core)
+
+    async def test_a_locked_batch_refuses_the_whole_file(self):
+        async with self.core() as core:
+            run = await core.scheduler.submit(1, "Locked", links("a"))
+            await core.idle()
+            await core.store.update_batch(run.batch_id, locked=True)
+            groups = [("New one", links("b")), ("locked", links("c")), ("Another", links("d"))]
+            with self.assertRaisesRegex(ValueError, "locked"):
+                await core.scheduler.submit_many(1, groups)
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM batches"), 1, "no batch half made")
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM queue"), 0)
+            self.assertEqual(core.scheduler.runs, {})
+            self.assertEqual(await core.scheduler.submit_many(1, []), [])
+            # Two spellings of one batch are one run, not two runs on one batch.
+            runs = await core.scheduler.submit_many(1, [("Two", links("e")), ("two", [Item(2, "f", "http://x/f")])])
+            self.assertEqual([(r.name, r.total) for r in runs], [("Two", 2)])
+            await core.idle()
+
+    async def test_batches_of_a_file_are_admitted_one_after_the_other(self):
+        async with self.core(source=FakeSource(delay=30), heavy_slots=1) as core:
+            groups = [(name, [Item(i, f"{name}{i}", f"http://x/{name}{i}") for i in range(1, 501)]) for name in "AB"]
+            await core.scheduler.submit_many(1, groups)
+            heavy = core.scheduler._waiting[Lane.HEAVY]
+            await self.wait_for(lambda: len(heavy) + len(core.scheduler._downloading) == 1000)
+            line = [job.title for job in heavy._lines[1]]
+            self.assertEqual(line, [f"A{i}" for i in range(2, 501)] + [f"B{i}" for i in range(1, 501)],
+                             "chunks of two batches must not interleave in the user's line")
+
+    async def test_batches_of_a_file_resume_in_file_order(self):
+        names = ("Zeta", "Alpha", "Mid")
+        core = self.core(source=FakeSource(delay=30), heavy_slots=1)
+        await core.__aenter__()
+        first = [(n, [Item(i, f"{n}{i}", f"http://x/{n}{i}") for i in range(1, 4)]) for n in names]
+        await core.scheduler.submit_many(1, first)
+        await asyncio.sleep(0.01)  # a later file is saved later
+        await core.scheduler.submit_many(1, [("Later", links("l1", "l2"))])
+        await core.scheduler.submit_many(2, [("Other user", links("o1"))])
+        await self.wait_for(lambda: core.source.started)
+        await asyncio.sleep(0.05)
+        await core.kill()  # the running file gets a crash; the order must survive anyway
+        again = self.core(source=FakeSource(delay=30), heavy_slots=1)
+        await again.__aenter__()
+        try:
+            # queue_load claims the rows it returns: resume() is the one reading.
+            runs = await again.scheduler.resume()
+            expected = [f"{n}{i}" for n in names for i in range(1, 4)] + ["Title l1", "Title l2"]
+            self.assertEqual([j.title for r in runs if r.user_id == 1 for j in r.jobs.values()], expected)
+            self.assertEqual([r.name for r in runs if r.user_id == 1], [*names, "Later"])
+            heavy = again.scheduler._waiting[Lane.HEAVY]
+            await self.wait_for(lambda: len(heavy) + len(again.scheduler._downloading) == 12)
+            mine = [j.title for j in heavy._lines.get(1, [])]
+            started = [j.title for j in again.scheduler._downloading.values() if j.user_id == 1]
+            self.assertEqual(started + mine, expected)
+        finally:
+            await again.__aexit__()
 
     async def test_states_are_visible(self):
         async with self.core(source=FakeSource(delay=0.2)) as core:
