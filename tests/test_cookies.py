@@ -81,18 +81,39 @@ class ParseTest(unittest.TestCase):
 
 class ToolsTest(unittest.TestCase):
     def test_lines(self):
-        found = {"yt_dlp": "2026.07.04", "ejs": "0.8.0", "deno": True}
-        self.assertEqual(cookies.tools_line(found), "YouTube: yt-dlp 2026.07.04, challenge solver yt-dlp-ejs 0.8.0, JS runtime deno")
+        found = {"yt_dlp": "2026.07.04", "ejs": "0.8.0", "js": "deno 2.5.6"}
+        self.assertEqual(cookies.tools_line(found),
+                         "YouTube: yt-dlp 2026.07.04, challenge solver yt-dlp-ejs 0.8.0, JS runtime deno 2.5.6")
         self.assertFalse(cookies.tools_missing(found))
-        missing = {"yt_dlp": "2026.07.04", "ejs": "", "deno": False}
-        self.assertIn("yt-dlp-ejs MISSING, JS runtime deno MISSING (some or all formats missing", cookies.tools_line(missing))
+        self.assertIn("JS runtime node 22.11.0", cookies.tools_text({**found, "js": "node 22.11.0"}))
+        missing = {"yt_dlp": "2026.07.04", "ejs": "", "js": ""}
+        self.assertIn("yt-dlp-ejs MISSING, JS runtime MISSING (some or all formats missing", cookies.tools_line(missing))
         self.assertIn("— YouTube gives only some formats", cookies.tools_text(missing))
-        self.assertEqual(set(cookies.tools()), {"yt_dlp", "ejs", "deno"})
-        self.assertIs(cookies.tools(), cookies.tools(), "looked up once per process")
+        self.assertTrue(cookies.tools_missing({**found, "js": ""}))
+        self.assertEqual(set(cookies.tools()), {"yt_dlp", "ejs", "js"})
+
+    def test_runtime_comes_from_jsruntime(self):
+        """One lookup (utils/jsruntime.py): node counts when deno is missing,
+        JS_RUNTIMES is followed, and no path reaches the dashboard or the API."""
+        from unittest import mock
+
+        from telebatch.utils import jsruntime
+        from telebatch.utils.jsruntime import Runtime
+        node = [Runtime("deno"), Runtime("node", "/usr/bin/node", "22.11.0"), Runtime("quickjs"), Runtime("bun")]
+        with mock.patch.object(jsruntime, "_found", node):
+            self.assertEqual(cookies.tools()["js"], "node 22.11.0")
+            self.assertEqual(cookies.tools("none")["js"], "")
+            self.assertEqual(cookies.tools("deno")["js"], "")
+            self.assertEqual(cookies.tools("deno:/opt/deno/deno,node")["js"], "deno, node 22.11.0")
+            self.assertNotIn("/", json.dumps(cookies.tools("node:/opt/node/bin/node")))
+        old = [Runtime("deno", "/usr/bin/deno", "1.46.0", supported=False), *node[1:2]]
+        self.assertEqual(jsruntime.in_use("auto", old), "node 22.11.0")
+        self.assertEqual(jsruntime.in_use("auto", old[:1]), "")
 
     def test_check_names_them(self):
         """`python -m telebatch check`: listed, but optional (no FAIL of the whole check)."""
         from telebatch.__main__ import check
+        from telebatch.utils import jsruntime
         self.addCleanup(clock.set_zone, "UTC")
         with tempfile.TemporaryDirectory() as folder:
             settings = replace(Settings.from_env({}, demo=True), data_dir=Path(folder))
@@ -101,10 +122,12 @@ class ToolsTest(unittest.TestCase):
                 asyncio.run(check(settings))
         text = out.getvalue()
         self.assertIn("challenge solver yt-dlp-ejs", text)
-        self.assertIn("JS runtime deno", text)
-        found = cookies.tools()
-        if not (found["ejs"] and found["deno"]):
+        ok, line = jsruntime.summary("auto")
+        self.assertIn(line, text)
+        if not cookies.tools()["ejs"]:
             self.assertIn('optional, YouTube needs it: pip install "yt-dlp[default,deno]"', text)
+        if not ok:
+            self.assertIn("optional: install deno, or node 22 or newer", text)
 
 
 class JarTest(CoreTest):

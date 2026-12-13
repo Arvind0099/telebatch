@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -32,7 +33,7 @@ from telebatch.sources import Registry
 from telebatch.storage import thumbs
 from telebatch.storage.local import LocalStorage
 from telebatch.storage.telegram import TelegramStorage
-from telebatch.utils import clock, masking
+from telebatch.utils import clock, host, jsruntime, masking, winjob
 from telebatch.utils.aio import in_thread
 from telebatch.utils.cache import TTLCache
 from telebatch.utils.net import make_session
@@ -44,6 +45,8 @@ LOG = logging.getLogger("telebatch")
 
 DEFAULT_OPTIONS = {"quality": "720", "force": False, "caption": ""}
 LOOP_NOTE = ""  # why uvloop is not used, set by main()
+CHILDREN_NOTE = ""  # Windows: why child programs could outlive a hard stop, set by main()
+RESTART_EXIT = 3  # Windows, under deploy/windows/start.ps1: "start me again now"
 
 
 class App:
@@ -61,7 +64,7 @@ class App:
             remote = MongoRemote(settings.mongo_uri, settings.mongo_db)
         self.sync = SyncEngine(self.db, remote)
         self.store = Store(self.db, self.sync)
-        self.cookies = cookies.CookieJar(self.store)
+        self.cookies = cookies.CookieJar(self.store, js_runtimes=settings.js_runtimes)
         self.access = Access(settings, self.store)
         # Changed settings are kv rows: MongoDB and the backups carry them.
         self.live.attach_store(lambda: self.store.items(KV_PREFIX, strip=True),
@@ -105,15 +108,19 @@ class App:
         LOG.info("TeleBatch %s starting%s", __version__, " (demo: no Telegram)" if self.settings.demo else "")
         loop = type(asyncio.get_running_loop())
         LOG.info("Event loop: %s.%s%s", loop.__module__, loop.__qualname__, f" ({LOOP_NOTE})" if LOOP_NOTE else "")
+        if CHILDREN_NOTE:
+            LOG.warning("Programs started by TeleBatch may outlive a hard stop: %s", CHILDREN_NOTE)
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 LOG.warning("%s is not installed: merging, thumbnails and splitting will not work", tool)
-        found = await asyncio.to_thread(cookies.tools)  # looks at the disk once; cached after
-        LOG.log(logging.WARNING if cookies.tools_missing(found) else logging.INFO, "%s", cookies.tools_line(found))
         # The web server first: hosting platforms want an open port quickly.
         from telebatch.web.server import WebServer
         self.web = WebServer(self)
         await self.web.start()
+        for hint in host.hints(self.settings):
+            if hint.serious:
+                LOG.warning("%s", hint.text)
+        await self._log_youtube_tools()
 
         if self.settings.demo:
             self.storage = LocalStorage(self.settings.data_dir / "storage")
@@ -192,6 +199,22 @@ class App:
     async def announce(self, run: Run, text: str) -> None:
         if self.reporter:
             await self.reporter.announce(run, text)
+
+    async def _log_youtube_tools(self) -> None:
+        """What yt-dlp has for YouTube's challenges: the solver scripts and a
+        JavaScript runtime (utils/jsruntime.py, asked once for its version).
+        Only a hint: never a reason not to start."""
+        setting = self.settings.js_runtimes
+        try:
+            runtimes = await jsruntime.probe()
+            found = await asyncio.to_thread(cookies.tools, setting)  # reads the disk
+        except Exception as e:
+            LOG.warning("yt-dlp's tools for YouTube not checked: %s", type(e).__name__)
+            return
+        LOG.log(logging.WARNING if cookies.tools_missing(found) else logging.INFO, "%s", cookies.tools_line(found))
+        ok, text = jsruntime.summary(setting, runtimes)
+        if not ok:  # why: none installed, too old, JS_RUNTIMES=none, an old yt-dlp
+            LOG.warning("%s", text)
 
     # ── the library file ────────────────────────────────────────────
     async def _prepare_library(self) -> dict[str, str]:
@@ -507,8 +530,10 @@ def loop_factory() -> tuple[Callable[[], asyncio.AbstractEventLoop] | None, str]
 
 
 def main(settings: Settings) -> None:
-    global LOOP_NOTE
+    global LOOP_NOTE, CHILDREN_NOTE
     factory, LOOP_NOTE = loop_factory()
+    if sys.platform == "win32":
+        CHILDREN_NOTE = winjob.kill_children_with_me()
 
     async def run() -> bool:
         return await App(settings).run()
@@ -518,4 +543,24 @@ def main(settings: Settings) -> None:
     except KeyboardInterrupt:
         return
     if restart:
-        os.execv(sys.executable, [sys.executable, "-m", "telebatch", *sys.argv[1:]])
+        restart_process([sys.executable, "-m", "telebatch", *sys.argv[1:]])
+
+
+def restart_process(argv: list[str]) -> None:
+    """Start again in place. Windows has no exec: os.execv there starts a
+    detached copy and doesn't quote its arguments (a folder with a space
+    breaks it). So on Windows start.ps1 is asked to start the new copy, and
+    without it (NSSM, by hand) the new copy runs as a child that this process
+    waits for: whatever watches it keeps following one process. Ctrl+C
+    reaches both; the child stops cleanly, this one waits."""
+    if sys.platform != "win32":
+        os.execv(argv[0], argv)  # doesn't come back
+        return
+    if os.environ.get("TELEBATCH_SUPERVISOR") == "start.ps1":
+        sys.exit(RESTART_EXIT)  # no process left waiting in between
+    child = subprocess.Popen(argv)
+    while True:
+        try:
+            sys.exit(child.wait())
+        except KeyboardInterrupt:
+            continue

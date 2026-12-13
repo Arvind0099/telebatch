@@ -14,7 +14,7 @@ import sys
 
 from telebatch import __version__
 from telebatch.config import ConfigError, Settings
-from telebatch.utils import clock
+from telebatch.utils import clock, host, jsruntime, system
 
 
 async def check(settings: Settings) -> bool:
@@ -25,9 +25,18 @@ async def check(settings: Settings) -> bool:
         good = good and (ok or bool(hint.startswith("optional")))
         print(f"  {'OK  ' if ok else 'FAIL'}  {text}" + (f"  ({hint})" if hint and not ok else ""))
 
+    def note(serious: bool, text: str) -> None:
+        print(f"  {'WARN' if serious else 'NOTE'}  {text}")
+
     print(f"TeleBatch {__version__}, Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}")
     line(True, "configuration")
     line(sys.version_info >= (3, 11), "Python 3.11 or newer")
+    line(settings.runs_on != "vercel", f"running on {host.NAMES.get(settings.runs_on, settings.runs_on or 'an unknown system')}")
+    memory = system.machine_memory_mb()  # 0 where /proc can't be read (Android)
+    if memory:
+        # 900: a "1 GB" server shows about 960 MB
+        line(memory >= 900 or settings.heavy_slots <= 1, f"memory {memory:,} MB, HEAVY_SLOTS={settings.heavy_slots}",
+             "optional: HEAVY_SLOTS=1 below 1 GB (docs/CONFIGURATION.md)")
     clock.set_zone(settings.timezone)
     line(True, f"time zone {clock.name()} ({clock.label()}, {clock.offset()}), now {clock.fmt(None, '%H:%M')}")
     for tool in ("ffmpeg", "ffprobe"):
@@ -37,11 +46,15 @@ async def check(settings: Settings) -> bool:
         line(True, f"yt-dlp {yt_dlp.version.__version__}")
     except ImportError:
         line(False, "yt-dlp", "pip install yt-dlp")
-    # YouTube's JavaScript challenges: without both, few or no formats.
+    # YouTube's JavaScript challenges: the solver scripts and a runtime to run
+    # them (utils/jsruntime.py); without both, few or no formats.
     from telebatch.cookies import tools
-    found, hint = tools(), 'optional, YouTube needs it: pip install "yt-dlp[default,deno]"'
-    line(bool(found["ejs"]), f"challenge solver yt-dlp-ejs {found['ejs']}".rstrip(), hint)
-    line(found["deno"], "JS runtime deno", hint)
+    runtimes = await jsruntime.probe()
+    found = tools(settings.js_runtimes)
+    line(bool(found["ejs"]), f"challenge solver yt-dlp-ejs {found['ejs']}".rstrip(),
+         'optional, YouTube needs it: pip install "yt-dlp[default,deno]"')
+    ok, text = jsruntime.summary(settings.js_runtimes, runtimes)
+    line(ok, text, "optional: install deno, or node 22 or newer (docs/DEPLOY.md)")
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         probe = settings.data_dir / ".probe"
@@ -76,6 +89,8 @@ async def check(settings: Settings) -> bool:
         except Exception as e:
             line(False, "Telegram", f"{type(e).__name__}: {e}")
     line(settings.dashboard_enabled, "dashboard password", "optional: without ADMIN_PASSWORD the dashboard is off")
+    for hint in host.hints(settings):
+        note(hint.serious, hint.text)
     return good
 
 

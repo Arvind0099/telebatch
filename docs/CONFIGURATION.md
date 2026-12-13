@@ -132,12 +132,14 @@ like the other security switches.
 ## YouTube
 
 See [YOUTUBE.md](YOUTUBE.md); the cookies are uploaded with `/cookies` or on the dashboard.
-The first two are **live** (group *YouTube*); `DENO_DIR` belongs to the container.
+The first two are **live** (group *YouTube*); `JS_RUNTIMES` is env-only (it can name a
+program for yt-dlp to start); `DENO_DIR` belongs to the container.
 
 | Name | Default | Meaning |
 |---|---|---|
 | `BLOCK_WAIT_MINUTES` | 30 | **live** · when YouTube refuses the server's IP, its links wait this long (0–240) and the rest goes on. 0: they fail at once. A wait that has begun keeps its end; the next one uses the new value |
 | `YOUTUBE_FALLBACK_CLIENTS` | `tv_samsung,web_embedded` | **live** · yt-dlp player clients for the one immediate second try after such a refusal (names of letters, digits, `_` and `-`, separated by commas). `off`: no second try. Applies to the next download |
+| `JS_RUNTIMES` | `auto` | env-only · the JavaScript runtime yt-dlp uses for YouTube's challenges. `auto`: whatever is installed (deno 2.3+, node 22+, QuickJS, bun; this Python's scripts folder first, then `PATH`). A list such as `node` or `node,deno` uses exactly those, each optionally with its program: `node:/opt/node/bin/node`. `none`: no JavaScript (YouTube then gives only some formats or none). The start-up log, `check`, `/cookies` and the cookie card on the *System* page say what is used. [DEPLOY.md](DEPLOY.md#javascript-for-youtube) |
 | `DENO_DIR` | `/tmp/deno` | container only: deno's cache, must be writable |
 
 ## Other
@@ -181,4 +183,11 @@ Slots are live: try a value with `/control` or the *Settings* page and watch
 memory on the *System* page before you put it in the environment.
 
 The *System* and *Queue* pages show the memory of the bot **and** of everything it
-started, which is what the server counts.
+started, which is what the server counts. `python -m telebatch check` compares the
+machine's memory with `HEAVY_SLOTS`.
+
+## Detected, not set
+
+`check` and the start-up log also look at *where* TeleBatch runs (Termux, Windows,
+Heroku, Render, a container; `utils/host.py`) and give hints for that place, for
+example `MONGO_URI` and `TRUST_PROXY` on Heroku and Render. Nothing is changed by it.

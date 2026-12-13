@@ -395,7 +395,7 @@ async def system(request: web.Request) -> web.Response:
               users=[{"id": uid, "note": note} for uid, note in users.items()],
               api=await app.apibatches.summary(),
               sources=[src.name for src in app.sources.sources], cookies=await app.cookies.describe(),
-              tools=cookies.tools(),
+              tools=cookies.tools(s.js_runtimes),
               # The values in use (live over env), and which were changed live.
               settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
                         "ready_limit": s.ready_limit, "attempts": s.attempts, "split_mb": s.split_mb,

@@ -1,0 +1,50 @@
+# Render Blueprint: one Docker web service. docs/DEPLOY.md (Render) explains
+# every choice; https://render.com/docs/blueprint-spec has all the fields.
+services:
+  - type: web
+    name: telebatch
+    runtime: docker
+    # 0.5 CPU / 512 MB, paid. "free" sleeps after 15 minutes without a visit
+    # (the bot then stops answering) and may be restarted at any time.
+    plan: 0.5c-512mb
+    region: oregon             # or ohio, virginia, frankfurt, singapore; fixed once created
+    numInstances: 1            # exactly one copy per bot token
+    healthCheckPath: /health
+    # A deploy starts the new copy before the old one stops. Without a disk the
+    # old one gets this long to save its queue after SIGTERM.
+    maxShutdownDelaySeconds: 60
+    # Render's advice for Deploy buttons: deploy your copy when you choose.
+    autoDeployTrigger: "off"
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: STORAGE_CHAT
+        sync: false
+      # Render's disk is wiped at every deploy and restart: MongoDB keeps the
+      # queue and the library (a free MongoDB Atlas cluster is enough).
+      - key: MONGO_URI
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: TRUST_PROXY
+        value: "true"
+      - key: HEAVY_SLOTS
+        value: "1"
+      - key: TIMEZONE
+        value: UTC
+    # Or keep everything on Render instead of MongoDB (paid plans only):
+    # a persistent disk at /data, where the image keeps its data. Render then
+    # stops the old copy before it starts the new one (maxShutdownDelaySeconds
+    # can't be set with a disk: remove it). See docs/DEPLOY.md.
+    # disk:
+    #   name: data
+    #   mountPath: /data
+    #   sizeGB: 10

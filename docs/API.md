@@ -84,8 +84,8 @@ The cookie jar is described by counts and dates only, never a name or a value: `
 `valid`, `total`, `youtube` (YouTube/Google cookies), `login` (YouTube's sign-in
 cookies), `expires_at` (the earliest of those), `days_left`, `rejected_at` (when YouTube
 called them no longer valid, or `null`) and `tools`: `yt_dlp` (version), `ejs` (version of
-yt-dlp's challenge solver, `""` when missing), `deno` (`true` when the JavaScript runtime
-is there). `/api/system` has the same as `cookies`, and `tools`.
+yt-dlp's challenge solver, `""` when missing), `js` (the JavaScript runtime yt-dlp uses
+under `JS_RUNTIMES`, with its version, like `deno 2.5.6`; `""` when there is none). `/api/system` has the same as `cookies`, and `tools`.
 
 `/api/status` also lists `holds`: sites that refuse this server right now (YouTube
 blocking its IP), each with `key`, `site`, `held` (links waiting), `left` (seconds),

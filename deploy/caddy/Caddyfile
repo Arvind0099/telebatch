@@ -1,0 +1,9 @@
+# HTTPS for the dashboard: docker compose --profile https up -d
+# with DOMAIN=bot.example.com and TRUST_PROXY=true in .env, and the domain's
+# DNS pointing at this server (ports 80 and 443 open). Caddy gets and renews
+# the certificate by itself. Without Docker: replace bot:8080 by 127.0.0.1:8080
+# and DOMAIN by your domain, in /etc/caddy/Caddyfile (docs/DEPLOY.md).
+{$DOMAIN} {
+    # The live view is a stream (text/event-stream): Caddy passes it on at once.
+    reverse_proxy bot:8080
+}

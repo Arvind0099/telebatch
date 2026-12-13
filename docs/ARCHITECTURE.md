@@ -32,7 +32,10 @@ telebatch/
   bot/             commands, buttons, the live card and the failure card, /control
   web/             dashboard: server, API, static files; apiv1.py + apikeys.py: the key-only API
   utils/           processes, network guard, caches, masking, text, clock (TIMEZONE),
-                   hlsgaps (HLS pieces a server no longer has)
+                   hlsgaps (HLS pieces a server no longer has), jsruntime (JavaScript
+                   for yt-dlp), host (where it runs), winjob (Windows)
+deploy/            Docker entrypoint, systemd unit, install scripts for Linux, Windows,
+                   Termux; Caddy (docs/DEPLOY.md)
 ```
 
 ## The life of a file
@@ -166,6 +169,10 @@ their links, read from the database by batch id and start time.
 | Workers never send Telegram messages; a failure goes onto its run and the reporter shows it on the run's one failure card | a message per failure put 100+ messages in a chat, and each send held its download slot through Telegram's flood waits |
 | Work credited to the time left never goes back, and each job is credited once, in `_close` | a falling total makes the rate negative or jump; dead links credited as done make the rest look fast |
 | A card's last edit (summary, stopped, restarting) is made under the card's lock, with `closed` set first | an edit already on its way would otherwise land afterwards and overwrite it |
+| Test for Windows (`sys.platform == "win32"`), never for `"linux"`; hints about the hosting platform come from `utils/host.py` (`settings.runs_on`) | Termux's newer Pythons say `"android"`; package markers too (`requirements.txt` leaves uvloop out there) |
+| System numbers (`utils/system.py`) never raise: what can't be read is 0 | Android hides `/proc/stat` from apps; `/status` and the dashboard must still work |
+| On Windows the process sits in a kill-on-close job (`utils/winjob.py`); `/restart` exits with 3 for `start.ps1` to start it again, or (without `start.ps1`) runs the new copy as a child (`app.restart_process`) | Windows has no exec and doesn't end children with their parent: a stopped task would leave a second bot running |
+| JavaScript runtimes for yt-dlp are found in one place, `utils/jsruntime.py` (asked for their versions once, at start); yt-dlp's options, `cookies.tools()` (log, `/cookies`, the cookie card, `/api/system`) and `check` all read it, never a path | two lookups would disagree: a deno-only check called node, which yt-dlp was using, missing |
 
 ## Stopping
 

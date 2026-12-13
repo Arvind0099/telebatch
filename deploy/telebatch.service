@@ -1,4 +1,5 @@
-# systemd unit for a server without Docker. See docs/DEPLOY.md.
+# systemd unit for a server without Docker. deploy/linux/install.sh puts it in
+# place (with your folder and account filled in); see docs/DEPLOY.md.
 [Unit]
 Description=TeleBatch
 After=network-online.target
@@ -7,11 +8,15 @@ Wants=network-online.target
 [Service]
 User=telebatch
 WorkingDirectory=/opt/telebatch
-EnvironmentFile=/opt/telebatch/.env
-Environment=MALLOC_ARENA_MAX=2 PYTHONUNBUFFERED=1
+# The settings: TeleBatch reads /opt/telebatch/.env itself. No EnvironmentFile=:
+# systemd reads quotes and "#" differently, and its values would win.
+# CacheDirectory: yt-dlp's and deno's caches (the program folder is read-only).
+CacheDirectory=telebatch
+Environment=MALLOC_ARENA_MAX=2 PYTHONUNBUFFERED=1 XDG_CACHE_HOME=/var/cache/telebatch DENO_DIR=/var/cache/telebatch/deno
 ExecStart=/opt/telebatch/.venv/bin/python -m telebatch
 Restart=on-failure
 RestartSec=10
+# time to save the queue
 TimeoutStopSec=40
 NoNewPrivileges=true
 ProtectSystem=strict

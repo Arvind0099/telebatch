@@ -48,11 +48,13 @@ lives in memory only, so after a restart the next YouTube download finds out aga
 Since late 2025 yt-dlp needs a JavaScript runtime to solve YouTube's challenges.
 Without it YouTube gives only some formats or none, with cookies or without.
 `requirements.txt` installs `yt-dlp[default,deno]`: the challenge scripts
-(`yt-dlp-ejs`, in the version yt-dlp pins) and `deno`.
+(`yt-dlp-ejs`, in the version yt-dlp pins) and `deno`. node 22 or newer, QuickJS
+and bun work too: `JS_RUNTIMES` (default `auto`) picks what is installed, deno
+first (`utils/jsruntime.py`, [DEPLOY.md](DEPLOY.md#javascript-for-youtube)).
 
 The start-up log has a line for it (`YouTube: yt-dlp …, challenge solver yt-dlp-ejs …,
-JS runtime deno`, a warning when something is missing), and so have
-`python -m telebatch check` and the *Cookies* card.
+JS runtime deno 2.5.6`, a warning when something is missing, and why), and so have
+`python -m telebatch check`, `/cookies` and the *Cookies* card.
 
 The container updates yt-dlp on every start (`UPDATE_YTDLP`) together with the
 `yt-dlp-ejs` it pins; deno stays the one of the image. deno keeps a cache in
@@ -96,4 +98,4 @@ video data itself, *Sign in to confirm* and every other site are handled as befo
 | *YouTube wants a sign-in* | Upload cookies as above |
 | *YouTube rejected the cookies* | Export them again from a private window, upload, close the window without signing out |
 | *YouTube refuses this server* (links wait) | Nothing; or restart/redeploy for another IP address |
-| *challenge solver … missing* / *JS runtime missing*, few formats | `pip install "yt-dlp[default,deno]"` (the image has both) |
+| *challenge solver … missing* / *JS runtime missing*, few formats | `pip install "yt-dlp[default,deno]"` (the image has both), or install node 22+; check `JS_RUNTIMES` |

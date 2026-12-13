@@ -15,6 +15,24 @@ services:
     stop_grace_period: 40s   # time to save the queue
     init: false              # the image brings its own (tini)
 
+  # HTTPS for the dashboard (docs/DEPLOY.md): DOMAIN=bot.example.com and
+  # TRUST_PROXY=true in .env, then   docker compose --profile https up -d
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data        # certificates: keep them, or Let's Encrypt's limits bite
+      - caddy_config:/config
+    depends_on: [bot]
+    restart: unless-stopped
+
   # docker compose --profile mongo up -d   and   MONGO_URI=mongodb://mongo:27017
   mongo:
     image: mongo:7
@@ -27,3 +45,5 @@ services:
 volumes:
   data:
   mongo:
+  caddy_data:
+  caddy_config:

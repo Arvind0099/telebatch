@@ -71,3 +71,10 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   reorder or remove an old one. A new synced table ends its script with
   `outbox_triggers("name")` and goes into `SYNCED` (and `LIBRARY` if backups carry it).
   Recipe: docs/DATABASE.md "Changing the schema"; check: `python -m pytest tests/test_schema.py`.
+- Deploy scripts (docs/DEPLOY.md): `deploy/linux`, `deploy/termux` are bash with
+  `set -euo pipefail`, executable in git, safe to run twice; every `deploy/**/*.sh` is
+  shellcheck-clean. `deploy/windows/*.ps1` run on Windows PowerShell 5.1: ASCII only, CRLF
+  (`.gitattributes`), no `&&`/`??`/ternary. `python -m pytest tests/test_deploy.py` checks them.
+- Platform: test for `sys.platform == "win32"`, never `== "linux"` (Termux says `"android"`).
+  Hosting hints live in `utils/host.py`; `utils/system.py` numbers never raise. JavaScript
+  runtimes for yt-dlp are looked for only in `utils/jsruntime.py` (`cookies.tools()` reads it).

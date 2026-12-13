@@ -9,7 +9,8 @@ Two kinds of setting:
 * env-only: credentials, owner ids, chats, paths, MongoDB, the dashboard's
   address and password, and the security switches ALLOW_PRIVATE_URLS,
   TRUST_PROXY, API_ENABLED, API_CORS_ORIGINS and SHARE_LINKS (a stolen
-  dashboard session must not weaken them). Read once;
+  dashboard session must not weaken them), and JS_RUNTIMES (it can name a
+  program for yt-dlp to start). Read once;
   they never change while running. Nothing used before the database opens
   can be live (DB_CHECK_ON_START: the check runs before it opens).
 * live (`TUNABLES` below): limits, timeouts, slots... The environment gives
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from telebatch.core.live import Setting
-from telebatch.utils import clock
+from telebatch.utils import clock, host, jsruntime
 
 # How long a shared link works: the choices of the Share dialog.
 SHARE_EXPIRY = {"1h": 3600, "24h": 86400, "7d": 7 * 86400}
@@ -198,6 +199,8 @@ class Settings:
     log_level: str = "INFO"
     timezone: str = "UTC"  # for what people read; stored times are always UTC
     dyno: str = ""         # set by Heroku (web.1): turns on the restart countdown
+    js_runtimes: str = "auto"  # JavaScript for yt-dlp (YouTube): auto | none | node,deno,…
+    runs_on: str = ""  # detected, not set: termux, windows, heroku, render, container, … (utils/host.py)
     demo: bool = False
     # Live settings whose environment variable was set (for the start log)
     explicit: frozenset[str] = field(default=frozenset(), repr=False)
@@ -279,6 +282,8 @@ class Settings:
             log_level=r.live("log_level"),
             timezone=_zone(r),
             dyno=r.text("DYNO"),
+            js_runtimes=_js_runtimes(r),
+            runs_on=host.detect(merged),
             demo=demo,
             explicit=frozenset(t.env for t in TUNABLES if t.env and r.text(t.env)),
         )
@@ -423,6 +428,16 @@ def _origins(r: _Reader) -> tuple[str, ...]:
             continue
         out.append(origin)
     return tuple(dict.fromkeys(out))
+
+
+def _js_runtimes(r: _Reader) -> str:
+    value = r.text("JS_RUNTIMES", "auto")
+    try:
+        jsruntime.parse(value)
+    except ValueError as e:
+        r.problems.append(f"JS_RUNTIMES: {e}")
+        return "auto"
+    return value
 
 
 def _zone(r: _Reader) -> str:

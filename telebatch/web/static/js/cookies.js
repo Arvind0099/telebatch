@@ -27,8 +27,8 @@ export function cookieState(c) {
 }
 
 export function toolsLine(t = {}) {
-  const missing = !t.ejs || !t.deno;
-  return `yt-dlp ${esc(t.yt_dlp || 'missing')} · challenge solver ${t.ejs ? 'yt-dlp-ejs ' + esc(t.ejs) : '<b>missing</b>'} · JS runtime ${t.deno ? 'deno' : '<b>missing</b>'}`
+  const missing = !t.ejs || !t.js;
+  return `yt-dlp ${esc(t.yt_dlp || 'missing')} · challenge solver ${t.ejs ? 'yt-dlp-ejs ' + esc(t.ejs) : '<b>missing</b>'} · JS runtime ${t.js ? esc(t.js) : '<b>missing</b>'}`
     + (missing ? ' <span class="warnline">— YouTube gives only some formats or none without them</span>' : '');
 }
 

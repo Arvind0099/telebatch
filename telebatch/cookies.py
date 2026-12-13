@@ -24,10 +24,7 @@ import asyncio
 import functools
 import logging
 import math
-import os
 import re
-import shutil
-import sysconfig
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,7 +33,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from telebatch.db.store import StoreError
-from telebatch.utils import clock
+from telebatch.utils import clock, jsruntime
 from telebatch.utils.aio import in_thread
 
 LOG = logging.getLogger("telebatch.cookies")
@@ -142,36 +139,32 @@ def _version(name: str) -> str:
         return ""
 
 
-def _deno() -> bool:
-    """Where yt-dlp looks: next to this Python's scripts first (a venv that
-    is not on PATH), then PATH."""
-    scripts = sysconfig.get_path("scripts") or ""
-    exe = sysconfig.get_config_var("EXE") or ""
-    candidate = os.path.join(scripts, "deno" + exe)
-    if scripts and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-        return True
-    return shutil.which("deno") is not None
-
-
 @functools.cache
-def tools() -> dict:
+def _ejs() -> str:
+    """yt-dlp-ejs's version; looked up once per process (it reads the disk)."""
+    return _version("yt-dlp-ejs")
+
+
+def tools(js_runtimes: str = "auto") -> dict:
     """yt-dlp's version and whether it can solve YouTube's JavaScript
-    challenges: yt-dlp-ejs (the solver scripts) and deno (the runtime), the
-    pip extras "default,deno". Without them YouTube gives only some formats
-    or none, with cookies or without. Once per process; the first call looks
-    at the disk, so make it in a thread (App.start does)."""
-    return {"yt_dlp": _version("yt-dlp"), "ejs": _version("yt-dlp-ejs"), "deno": _deno()}
+    challenges: yt-dlp-ejs (the solver scripts) and a JavaScript runtime
+    (deno from the pip extras "default,deno", or node, QuickJS, bun: whatever
+    JS_RUNTIMES gives yt-dlp, utils/jsruntime.py). Without them YouTube gives
+    only some formats or none, with cookies or without. `js` names the
+    runtime and its version, never its path. The first call looks at the
+    disk (App.start makes it in a thread, after jsruntime.probe())."""
+    return {"yt_dlp": jsruntime.ytdlp_version(), "ejs": _ejs(), "js": jsruntime.in_use(js_runtimes)}
 
 
 def tools_missing(found: dict) -> bool:
-    return not (found.get("ejs") and found.get("deno"))
+    return not (found.get("ejs") and found.get("js"))
 
 
 def tools_line(found: dict) -> str:
     """For the boot log."""
     line = (f"YouTube: yt-dlp {found.get('yt_dlp') or 'MISSING'}, challenge solver "
             f"{'yt-dlp-ejs ' + found['ejs'] if found.get('ejs') else 'yt-dlp-ejs MISSING'}, "
-            f"JS runtime {'deno' if found.get('deno') else 'deno MISSING'}")
+            f"JS runtime {found.get('js') or 'MISSING'}")
     if tools_missing(found):
         line += ' (some or all formats missing; pip install "yt-dlp[default,deno]")'
     return line
@@ -181,7 +174,7 @@ def tools_text(found: dict) -> str:
     """One line for people (plain text)."""
     line = (f"yt-dlp {found.get('yt_dlp') or 'missing'} · challenge solver "
             f"{'yt-dlp-ejs ' + found['ejs'] if found.get('ejs') else 'missing'} · "
-            f"JS runtime {'deno' if found.get('deno') else 'missing'}")
+            f"JS runtime {found.get('js') or 'missing'}")
     return line + (f" — {TOOLS_MISSING}" if tools_missing(found) else "")
 
 
@@ -198,9 +191,10 @@ class CookieGrant:
 
 
 class CookieJar:
-    def __init__(self, store, now: Callable[[], float] = time.time):
+    def __init__(self, store, now: Callable[[], float] = time.time, js_runtimes: str = "auto"):
         self.store = store
         self._now = now
+        self._js_runtimes = js_runtimes  # JS_RUNTIMES (env-only), for tools()
         self._generation = 0
         self._rejected_at: float | None = None
         self._summary: tuple[str, dict] | None = None  # (text, parse(text))
@@ -297,7 +291,8 @@ class CookieJar:
         never a cookie's name or value."""
         text = await self.text()
         state = {"set": bool(text), "valid": False, "total": 0, "youtube": 0, "login": 0,
-                 "expires_at": None, "days_left": None, "rejected_at": None, "tools": tools()}
+                 "expires_at": None, "days_left": None, "rejected_at": None,
+                 "tools": tools(self._js_runtimes)}
         if not text:
             return state
         info = await self._info(text)

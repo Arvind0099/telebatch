@@ -614,7 +614,7 @@ class WebTest(CoreTest):
         await self.login()
         state = await self.call("GET", "/api/cookies")
         self.assertEqual((state["set"], state["valid"], state["rejected_at"]), (False, False, None))
-        self.assertEqual(set(state["tools"]), {"yt_dlp", "ejs", "deno"})
+        self.assertEqual(set(state["tools"]), {"yt_dlp", "ejs", "js"})
         await self.call("DELETE", "/api/cookies", status=404)
         for body, status in (({}, 400), ({"text": 5}, 400), ({"text": "  "}, 400), ({"text": "hello"}, 400),
                              ({"text": "x" * (1024 * 1024 + 1)}, 413)):
@@ -630,7 +630,7 @@ class WebTest(CoreTest):
                          {"set": True, "valid": True, "total": 2, "youtube": 1, "login": 1, "expires_at": expiry,
                           "days_left": 10})
         system = await self.call("GET", "/api/system")
-        self.assertEqual((system["cookies"]["total"], set(system["tools"])), (2, {"yt_dlp", "ejs", "deno"}))
+        self.assertEqual((system["cookies"]["total"], set(system["tools"])), (2, {"yt_dlp", "ejs", "js"}))
         logs = await self.call("GET", "/api/logs?since=0")
         for answer in (state, system, logs, await self.call("GET", "/api/cookies")):
             self.assertNotIn("secret", json.dumps(answer), "never a value")

@@ -3,13 +3,14 @@
   "description": "A batch file of links in, a tidy Telegram library out.",
   "keywords": ["telegram", "bot", "downloader", "yt-dlp", "asyncio"],
   "stack": "container",
+  "success_url": "/",
   "env": {
     "API_ID": { "description": "From https://my.telegram.org", "required": true },
     "API_HASH": { "description": "From https://my.telegram.org", "required": true },
     "BOT_TOKEN": { "description": "From @BotFather", "required": true },
     "OWNER_ID": { "description": "Your numeric Telegram id", "required": true },
     "STORAGE_CHAT": { "description": "Channel id (-100…) where the bot is an administrator", "required": true },
-    "MONGO_URI": { "description": "Strongly recommended here: the disk is wiped on every restart, and the queue survives only with MongoDB", "required": false },
+    "MONGO_URI": { "description": "Strongly recommended here: the disk is wiped at every restart (at least once a day), and the queue survives only with MongoDB. A free MongoDB Atlas cluster is enough", "required": false },
     "ADMIN_USER": { "description": "Dashboard name", "value": "admin" },
     "ADMIN_PASSWORD": { "description": "Dashboard password (8 characters or more). Empty: no dashboard", "required": false },
     "SECRET_KEY": { "description": "Signs the dashboard sessions", "generator": "secret" },
@@ -18,7 +19,8 @@
     "FRAGMENT_CONNECTIONS": { "description": "Pieces of one HLS/DASH video fetched at once (lower on a 512 MB dyno). A default: /control changes it live", "value": "4", "required": false },
     "TIMEZONE": { "description": "Time zone for logs, dashboard and messages, like Asia/Kolkata or Europe/Berlin", "value": "UTC", "required": false },
     "DB_CHECK_ON_START": { "description": "Check the library file at every start and repair it if it is damaged", "value": "true", "required": false },
-    "API_ENABLED": { "description": "Lets your own programs send batches to /api/v1 with a key made on the dashboard. Keys survive restarts here only with MONGO_URI", "value": "true", "required": false }
+    "API_ENABLED": { "description": "Lets your own programs send batches to /api/v1 with a key made on the dashboard. Keys survive restarts here only with MONGO_URI", "value": "true", "required": false },
+    "UPDATE_YTDLP": { "description": "Fetch the newest yt-dlp at every start (false if the dyno takes longer than 60 s to start)", "value": "true", "required": false }
   },
-  "formation": { "web": { "quantity": 1 } }
+  "formation": { "web": { "quantity": 1, "size": "basic" } }
 }

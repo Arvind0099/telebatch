@@ -32,7 +32,7 @@ import aiohttp
 
 from telebatch.core.errors import Deferred, JobError, PermanentError, UnsupportedURL
 from telebatch.sources.base import FetchContext, Fetched, Source, canonical_url, extension
-from telebatch.utils import hlsgaps, proc
+from telebatch.utils import hlsgaps, jsruntime, proc
 from telebatch.utils.aio import in_thread
 from telebatch.utils.masking import mask
 from telebatch.utils.net import BlockedURL, check_host, check_url
@@ -195,6 +195,7 @@ class YtDlpSource(Source):
             argv += ["--extractor-args", f"youtube:player_client={clients}"]
         if local:
             argv.append("--enable-file-urls")
+        argv += jsruntime.args(s.js_runtimes)  # YouTube's challenges need JavaScript: utils/jsruntime.py
         return [*argv, *extra, "--", url or ctx.url]  # "--": a link can never become an option
 
     @staticmethod

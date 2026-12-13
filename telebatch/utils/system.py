@@ -1,5 +1,10 @@
 """What the machine looks like: memory of the bot AND its children, disk, CPU,
-the bot's own work folder, and when the platform restarts it next."""
+the bot's own work folder, and when the platform restarts it next.
+
+Every number is best effort. Android (Termux) hides most of /proc from apps,
+and some containers do too: what can't be read counts as 0 instead of
+breaking /status, /stats or the dashboard.
+"""
 from __future__ import annotations
 
 import os
@@ -11,7 +16,17 @@ import psutil
 
 from telebatch.utils.text import human_time
 
-_PROCESS = psutil.Process()
+_UNREADABLE = (psutil.Error, OSError)  # PermissionError on Android's /proc/stat
+
+
+def _own_process() -> psutil.Process | None:
+    try:
+        return psutil.Process()
+    except _UNREADABLE:
+        return None
+
+
+_PROCESS = _own_process()
 _STARTED = time.time()
 
 WORK_EVERY = 15.0               # walk the work folder at most this often
@@ -101,20 +116,61 @@ def restart_text(restart: dict, now: float | None = None) -> str:
     return "overdue"
 
 
-def snapshot(data_dir: Path, db_path: Path, work_dir: Path | None = None) -> dict:
-    """Blocking (walks /proc): call it in a thread."""
-    rss, children = _PROCESS.memory_info().rss, 0
-    for child in _PROCESS.children(recursive=True):
+def machine_memory_mb() -> int:
+    """All the memory of the machine (or the container's limit, if lower); 0 if unknown."""
+    try:
+        total = psutil.virtual_memory().total // 1048576
+    except _UNREADABLE:
+        total = 0
+    return min(m for m in (total, _LIMIT) if m) if total or _LIMIT else 0
+
+
+def _memory() -> tuple[int, int]:
+    """Bytes used by this process and its children, and how many processes that is."""
+    if _PROCESS is None:
+        return 0, 1
+    try:
+        rss = _PROCESS.memory_info().rss
+    except _UNREADABLE:
+        rss = 0
+    try:
+        children = _PROCESS.children(recursive=True)
+    except _UNREADABLE:
+        children = []
+    counted = 0
+    for child in children:
         try:
             rss += child.memory_info().rss
-            children += 1
-        except psutil.Error:
+            counted += 1
+        except _UNREADABLE:
             pass
-    disk = shutil.disk_usage(data_dir)
-    size = sum(p.stat().st_size for p in (db_path, db_path.with_name(db_path.name + "-wal")) if p.exists())
+    return rss, counted + 1
+
+
+def _cpu() -> float:
+    try:
+        return psutil.cpu_percent(interval=None)
+    except _UNREADABLE:
+        return 0.0
+
+
+def snapshot(data_dir: Path, db_path: Path, work_dir: Path | None = None) -> dict:
+    """Blocking (walks /proc): call it in a thread."""
+    rss, processes = _memory()
+    try:
+        disk = shutil.disk_usage(data_dir)
+        free, used, total = disk.free, disk.used, disk.total
+    except OSError:
+        free = used = total = 0
+    size = 0
+    for p in (db_path, db_path.with_name(db_path.name + "-wal")):
+        try:
+            size += p.stat().st_size
+        except OSError:
+            pass
     work, files = work_usage(work_dir) if work_dir else (0, 0)
-    return {"memory_mb": round(rss / 1048576), "memory_limit_mb": _LIMIT, "processes": children + 1,
-            "cpu": psutil.cpu_percent(interval=None), "disk_free_gb": round(disk.free / 1024**3, 1),
-            "disk_used_pct": round(disk.used / disk.total * 100) if disk.total else 0,
+    return {"memory_mb": round(rss / 1048576), "memory_limit_mb": _LIMIT, "processes": processes,
+            "cpu": _cpu(), "disk_free_gb": round(free / 1024**3, 1),
+            "disk_used_pct": round(used / total * 100) if total else 0,
             "uptime": int(time.time() - _STARTED), "db_size": size,
             "work_mb": round(work / 1048576, 1), "work_files": files}
