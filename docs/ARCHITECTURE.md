@@ -23,7 +23,7 @@ telebatch/
     remote.py      MongoDB, and a fake one for tests
   bot/             commands, buttons, the live card
   web/             dashboard: server, API, static files
-  utils/           processes, network guard, caches, masking, text
+  utils/           processes, network guard, caches, masking, text, clock (TIMEZONE)
 ```
 
 ## The life of a file
@@ -54,6 +54,8 @@ telebatch/
 | `in_thread` instead of `to_thread` where files are created | a cancelled `to_thread` keeps running behind your back |
 | No aggregate query over big tables while serving a request | lists read `batch_stats` |
 | Deleting is marking (`deleted = 1`) | an absent row says nothing; a marked one can be merged |
+| Times are stored as Unix seconds and turned into text only on the way out, in `TIMEZONE` (`utils/clock.py`; `core.js` in the browser) | one clock for logs, dashboard and messages; old rows never need converting, and nothing is converted twice |
+| Per-day numbers count days of the zone (`clock.day_start`), never `ts // 86400` or `date(ts, 'unixepoch')` | those are UTC days: one evening would be split over two bars |
 
 ## Stopping
 

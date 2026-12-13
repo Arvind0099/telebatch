@@ -14,6 +14,7 @@ import sys
 
 from telebatch import __version__
 from telebatch.config import ConfigError, Settings
+from telebatch.utils import clock
 
 
 async def check(settings: Settings) -> bool:
@@ -27,6 +28,8 @@ async def check(settings: Settings) -> bool:
     print(f"TeleBatch {__version__}, Python {platform.python_version()}, SQLite {sqlite3.sqlite_version}")
     line(True, "configuration")
     line(sys.version_info >= (3, 11), "Python 3.11 or newer")
+    clock.set_zone(settings.timezone)
+    line(True, f"time zone {clock.name()} ({clock.label()}, {clock.offset()}), now {clock.fmt(None, '%H:%M')}")
     for tool in ("ffmpeg", "ffprobe"):
         line(shutil.which(tool) is not None, tool, "install ffmpeg")
     try:

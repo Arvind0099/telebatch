@@ -13,9 +13,19 @@ import sys
 from collections import deque
 from pathlib import Path
 
+from telebatch.utils import clock
 from telebatch.utils.masking import Masker
 
 FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
+class ZonedFormatter(logging.Formatter):
+    """Line times in the TIMEZONE setting, asked for on every line so a
+    change applies at once. Same text shape as before (no zone suffix)."""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        return clock.fmt(record.created, datefmt or DATEFMT)
 
 
 class _MaskingQueueHandler(logging.handlers.QueueHandler):
@@ -52,7 +62,7 @@ class LogSystem:
         data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / "telebatch.log"
         self.ring = RingBuffer()
-        formatter = logging.Formatter(FORMAT, "%Y-%m-%d %H:%M:%S")
+        formatter = ZonedFormatter(FORMAT, DATEFMT)
         console = logging.StreamHandler(sys.stderr)
         self._file = logging.handlers.RotatingFileHandler(
             self.path, maxBytes=5 * 1024 * 1024, backupCount=1, encoding="utf-8")

@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from telebatch.utils import clock
+
 
 class ConfigError(Exception):
     """One or more settings are missing or invalid."""
@@ -136,6 +138,7 @@ class Settings:
     trust_proxy: bool = False
 
     log_level: str = "INFO"
+    timezone: str = "UTC"  # for what people read; stored times are always UTC
     demo: bool = False
 
     @property
@@ -201,6 +204,7 @@ class Settings:
             public_url=r.text("PUBLIC_URL").rstrip("/"),
             trust_proxy=r.flag("TRUST_PROXY", d.trust_proxy),
             log_level=r.text("LOG_LEVEL", d.log_level).upper(),
+            timezone=_zone(r),
             demo=demo,
         )
         if settings.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
@@ -210,3 +214,15 @@ class Settings:
         if r.problems:
             raise ConfigError(r.problems)
         return settings
+
+
+def _zone(r: _Reader) -> str:
+    """TIMEZONE, else TZ if it is a tz database name, else UTC. TZ is often
+    meant for the C library (":/etc/localtime"): then it is ignored quietly."""
+    wanted = r.text("TIMEZONE")
+    try:
+        return clock.resolve(wanted or r.text("TZ").lstrip(":"))[0]
+    except ValueError as e:
+        if wanted:
+            r.problems.append(f"TIMEZONE: {e}")
+        return "UTC"

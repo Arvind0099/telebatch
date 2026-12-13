@@ -13,6 +13,10 @@ changing the scheduler or the database. Run `python -m pytest` and `ruff check .
 - Settings only through `config.py`; no default credentials; secrets never in logs,
   backups or messages.
 - Bot texts are HTML: escape everything. Dashboard: `esc()` everything.
+- Times are stored as Unix seconds (UTC) and the JSON API sends numbers. Text for people
+  goes through `utils/clock.py` (`clock.stamp(ts)`, `clock.fmt(ts, pattern)`) or, in the
+  browser, `when()` / `clockTime()` / `fullTime()` from `core.js`. Never `time.strftime`,
+  `toLocaleString` or a stored, already formatted time.
 - Schema changes: append ONE independent script to `MIGRATIONS` (`db/schema.py`); never edit,
   reorder or remove an old one. A new synced table ends its script with
   `outbox_triggers("name")` and goes into `SYNCED` (and `LIBRARY` if backups carry it).

@@ -24,6 +24,7 @@ from telebatch.log import LogSystem
 from telebatch.sources import Registry
 from telebatch.storage.local import LocalStorage
 from telebatch.storage.telegram import TelegramStorage
+from telebatch.utils import clock
 from telebatch.utils.cache import TTLCache
 from telebatch.utils.masking import Masker
 from telebatch.utils.net import make_session
@@ -36,6 +37,7 @@ DEFAULT_OPTIONS = {"quality": "720", "force": False, "caption": ""}
 
 class App:
     def __init__(self, settings: Settings, remote=None):
+        clock.set_zone(settings.timezone)  # first: every log line uses it
         self.settings = settings
         self.logs = LogSystem(settings.data_dir, settings.log_level, Masker(settings.secrets()))
         self.db = Database(settings.db_path)
@@ -65,6 +67,7 @@ class App:
     # ── start ───────────────────────────────────────────────────────
     async def start(self) -> None:
         LOG.info("TeleBatch %s starting%s", __version__, " (demo: no Telegram)" if self.settings.demo else "")
+        LOG.info("Times are shown in %s (%s, %s)", clock.name(), clock.label(), clock.offset())
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 LOG.warning("%s is not installed: merging, thumbnails and splitting will not work", tool)
@@ -202,7 +205,7 @@ class App:
             snapshot, self.settings.data_dir, self.settings.db_path))
 
     async def backup(self) -> tuple[str, int]:
-        name = time.strftime("telebatch-%Y%m%d-%H%M%S.db.gz")
+        name = f"telebatch-{clock.fmt(None, '%Y%m%d-%H%M%S')}.db.gz"
         path = self.settings.data_dir / name
         try:
             await self.store.make_backup(path)

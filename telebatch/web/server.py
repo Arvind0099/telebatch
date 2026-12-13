@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from html import escape
 from pathlib import Path
 
 from aiohttp import web
@@ -11,6 +12,7 @@ from aiohttp import web
 from telebatch import __version__
 from telebatch.core.errors import JobError
 from telebatch.db.store import StoreError
+from telebatch.utils import clock
 from telebatch.web import api
 from telebatch.web.security import COOKIE, HEADERS, TTL, Sessions, client_address, is_https, same
 
@@ -122,7 +124,9 @@ class WebServer:
         raise web.HTTPFound("/queue")
 
     async def shell(self, request: web.Request) -> web.Response:
-        return web.Response(text=self._shell, content_type="text/html")
+        # The zone per request: the browser formats every time in it.
+        page = self._shell.replace("{{tz}}", escape(clock.name())).replace("{{tzlabel}}", escape(clock.label()))
+        return web.Response(text=page, content_type="text/html")
 
     async def login_page(self, request: web.Request) -> web.Response:
         if self.sessions.valid(request.cookies.get(COOKIE)):

@@ -1,4 +1,4 @@
-import {$, api, ask, esc, icon, setNumber, size, span, syncList, toast, when} from './core.js';
+import {$, TZ_LABEL, api, ask, clockTime, esc, icon, setNumber, size, span, syncList, toast, when} from './core.js';
 
 const CIRCLE = 339.3;
 const STATES = {downloading: ['a1', 'Downloading'], uploading: ['a2', 'Uploading'], ready: ['info', 'Ready'], queued: ['', 'Waiting']};
@@ -127,7 +127,7 @@ export function mount(page) {
     source = new EventSource('/api/stream');
     source.onmessage = e => {
       render(JSON.parse(e.data));
-      $('#stamp', page).textContent = 'Live · ' + new Date().toLocaleTimeString();
+      $('#stamp', page).textContent = `Live · ${clockTime()} ${TZ_LABEL}`.trim();
       $('#live', page).className = 'dot live ok';
     };
     source.onerror = () => {

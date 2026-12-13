@@ -10,6 +10,7 @@ from aiohttp import web
 
 from telebatch.app import App
 from telebatch.config import Settings
+from telebatch.utils import clock
 from telebatch.web.security import ATTEMPTS, Sessions, same
 from tests.helpers import CoreTest
 
@@ -142,6 +143,24 @@ class WebTest(CoreTest):
             self.assertEqual(r.status, 404)
         async with self.http.get(self.base + "/static/%2e%2e/server.py") as r:
             self.assertIn(r.status, (403, 404))
+
+    async def test_times_follow_the_zone(self):
+        self.addCleanup(clock.set_zone, "UTC")
+        await self.login()
+        self.assertIn('<meta name="tz" content="UTC" data-label="UTC">', await self.call("GET", "/queue"))
+        await self.shutdown()
+        await self.boot(timezone="Asia/Kolkata")
+        await self.login()
+        self.assertIn('<meta name="tz" content="Asia/Kolkata" data-label="IST">', await self.call("GET", "/logs"))
+        system = await self.call("GET", "/api/system")
+        self.assertEqual((system["clock"]["zone"], system["clock"]["label"], system["clock"]["offset"]),
+                         ("Asia/Kolkata", "IST", "UTC+05:30"))
+        self.assertEqual(system["settings"]["timezone"], "Asia/Kolkata")
+        self.assertIsInstance(system["clock"]["now"], float)  # times for programs stay numbers
+        await self.call("POST", "/api/submit", {"text": f"a: {self.files}/a.pdf"})
+        await self.quiet()
+        names = [b["name"] for b in (await self.call("GET", "/api/batches"))["batches"]]
+        self.assertEqual(names, [clock.fmt(None, "Links %Y-%m-%d")], "the day of the zone")
 
     # ── work ────────────────────────────────────────────────────────
     async def test_submit_to_library(self):

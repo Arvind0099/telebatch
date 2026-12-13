@@ -16,7 +16,7 @@ from telebatch.bot.router import button, command, help_text, keyboard, no_access
 from telebatch.core.batchfile import ParsedBatch, batch_name, parse_batch
 from telebatch.db.store import StoreError
 from telebatch.storage.telegram import flood_seconds
-from telebatch.utils import proc
+from telebatch.utils import clock, proc
 from telebatch.utils.text import clip, human_size, human_time
 
 PAGE = 8
@@ -64,7 +64,7 @@ async def on_links(app, message) -> None:
     if not parsed.items:
         await message.reply_text(help_text(await app.access.level(user_id)))
         return
-    await _offer(app, message, time.strftime("Links %Y-%m-%d"), parsed)
+    await _offer(app, message, clock.fmt(None, "Links %Y-%m-%d"), parsed)
 
 
 async def _offer(app, message, name: str, parsed: ParsedBatch) -> None:
@@ -414,7 +414,8 @@ async def thumb(app, message, args) -> None:
 async def stats(app, message, args) -> None:
     system, totals, sync = await asyncio.gather(app.system(), app.store.totals(), app.sync.status())
     cache = app.store.cache_stats()
-    lines = [f"🧠 Memory: {system['memory_mb']} MB" + (f" of {system['memory_limit_mb']} MB" if system["memory_limit_mb"] else ""),
+    lines = [f"🕐 {escape(clock.stamp(time.time()))}", "",
+             f"🧠 Memory: {system['memory_mb']} MB" + (f" of {system['memory_limit_mb']} MB" if system["memory_limit_mb"] else ""),
              f"💾 Disk: {system['disk_free_gb']} GB free", f"⚙️ CPU: {system['cpu']:.0f}%",
              f"⏱ Up: {human_time(system['uptime'])}", "",
              f"📦 {totals['batches']:,} batches, {totals['items']:,} files",

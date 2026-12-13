@@ -23,7 +23,9 @@ export function mount(page) {
     setNumber(el('nI'), d.totals.items);
     el('nDb').textContent = size(d.system.db_size); el('nC').textContent = d.cache.hit_rate + '%'; el('nK').textContent = d.cookies ? 'Set' : 'None';
     el('users').innerHTML = d.users.map(u => `<div class="lrow"><span class="grow"><b>${esc(u.note || 'User')}</b> <span class="sub mono">${esc(u.id)}</span></span><button class="btn ico bad" data-deny="${esc(u.id)}" aria-label="Remove">${icon('x')}</button></div>`).join('') || '<div class="sub spaced">Only the owners and sudo users from the configuration.</div>';
-    el('settings').innerHTML = Object.entries(NAMES).map(([k, n]) => `<div class="lrow"><span class="grow">${n}</span><b class="mono">${esc(d.settings[k])}</b></div>`).join('') + `<div class="lrow"><span class="grow">Up for</span><b class="mono">${span(d.system.uptime)}</b></div>`;
+    el('settings').innerHTML = Object.entries(NAMES).map(([k, n]) => `<div class="lrow"><span class="grow">${n}</span><b class="mono">${esc(d.settings[k])}</b></div>`).join('')
+      + `<div class="lrow"><span class="grow">Time zone</span><b class="mono">${esc([d.clock.zone, d.clock.label, d.clock.offset].join(' · '))}</b></div>`
+      + `<div class="lrow"><span class="grow">Up for</span><b class="mono">${span(d.system.uptime)}</b></div>`;
     el('sources').innerHTML = d.sources.map(n => `<span class="chip a2">${esc(n)}</span>`).join('');
   });
   page.onclick = async e => {

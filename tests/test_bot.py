@@ -14,6 +14,7 @@ from telebatch.bot.reporter import Reporter
 from telebatch.core.batchfile import parse_batch
 from telebatch.core.models import Job, Lane, Outcome, Run, State
 from telebatch.storage.telegram import TelegramStorage, message_link
+from telebatch.utils import clock
 from telebatch.utils.cache import TTLCache
 from tests.helpers import SETTINGS, CoreTest, FakeSource
 
@@ -262,7 +263,9 @@ class BotTest(CoreTest):
         await self.say("/caption by <me>")
         self.assertIn("by &lt;me&gt;", (await self.say("/settings")).text)
         self.assertIn("Nothing is running", (await self.say("/status")).text)
-        self.assertIn("batches", (await self.say("/stats", SUDO)).text)
+        stats = (await self.say("/stats", SUDO)).text
+        self.assertIn("batches", stats)
+        self.assertTrue(stats.startswith("🕐 ") and stats.splitlines()[0].endswith(clock.label()), stats)
         self.assertIn("Anna", (await self.say("/users", SUDO)).text)
         self.assertIn("nothing to retry", (await self.say("/retry")).text)
 

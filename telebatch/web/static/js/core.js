@@ -17,7 +17,36 @@ export const span = s => {
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
 };
-export const when = ts => ts ? new Date(ts * 1000).toLocaleString([], {day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'}) : '–';
+
+/* Times. The server stores Unix seconds and names its zone (TIMEZONE) in the
+   page; every time is shown in that zone, whatever zone this device is in.
+   TZ and TZ_LABEL are live bindings: setZone() updates them everywhere.
+   Formatters are cached: making one per row is slow on long lists. */
+export let TZ, TZ_LABEL = '';
+const formats = new Map();
+export function setZone(zone, label) {
+  formats.clear();
+  try { new Intl.DateTimeFormat(undefined, {timeZone: zone}); TZ = zone; TZ_LABEL = label || zone; }
+  catch (e) {  // a browser that does not know the zone: this device's own
+    TZ = undefined;
+    try { TZ_LABEL = new Intl.DateTimeFormat(undefined, {timeZoneName: 'short'}).formatToParts(new Date()).find(p => p.type === 'timeZoneName').value; }
+    catch (err) { TZ_LABEL = ''; }
+  }
+}
+const zoneTag = document.querySelector('meta[name="tz"]');
+setZone((zoneTag && zoneTag.content) || 'UTC', zoneTag && zoneTag.dataset.label);
+export function dtf(options) {
+  const key = JSON.stringify(options);
+  if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat(undefined, {...options, timeZone: TZ}));
+  return formats.get(key);
+}
+const show = (options, ts) => { try { return dtf(options).format(new Date(ts * 1000)); } catch (e) { return '–'; } };
+const SHORT = {day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'};
+const CLOCK = {hour: '2-digit', minute: '2-digit', second: '2-digit'};
+const FULL = {day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'};
+export const when = ts => ts ? show(SHORT, ts) : '–';                         // 13 Dec, 14:05
+export const clockTime = ts => show(CLOCK, ts || Date.now() / 1000);          // 14:05:09 (now without ts)
+export const fullTime = ts => ts ? `${show(FULL, ts)} ${TZ_LABEL}`.trim() : '–'; // 13 Dec 2026, 14:05 IST
 
 const PATHS = {
   video: '<rect x="3" y="6" width="12" height="12" rx="2.5"/><path d="M15 10.5l6-3.5v10l-6-3.5"/>',

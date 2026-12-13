@@ -25,10 +25,14 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/history` | `?outcome=&limit=` (≤ 1000) | `events` |
 | GET | `/api/logs` | `?since=` | `entries`, `last` |
 | GET | `/api/logs/download` | | the masked log file |
-| GET | `/api/system` | | sync, backup, users, settings |
+| GET | `/api/system` | | sync, backup, users, settings, `clock` |
 | POST | `/api/backup` | | `link`, `size` |
 | POST | `/api/users` | `id`, `note` | |
 | DELETE | `/api/users/{id}` | | `cancelled` |
+
+Times in answers are Unix seconds (UTC). The dashboard formats them in the bot's
+`TIMEZONE`, which `/api/system` names in `clock`: `zone`, `label` (`IST`), `offset`
+(`UTC+05:30`) and `now`.
 
 Status codes: 400 bad input, 401 sign in, 403 missing header, 404 gone, 409 already
 done, 429 too many sign-in attempts, 503 starting.

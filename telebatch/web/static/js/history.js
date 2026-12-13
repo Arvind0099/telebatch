@@ -1,4 +1,4 @@
-import {$, api, debounce, esc, latest, setNumber, stat, when} from './core.js';
+import {$, TZ_LABEL, api, debounce, esc, latest, setNumber, stat, when} from './core.js';
 
 const CLS = {uploaded: 'ok', existing: 'info', failed: 'bad', cancelled: 'warn'};
 const LABEL = {uploaded: 'Uploaded', existing: 'Known', failed: 'Failed', cancelled: 'Cancelled'};
@@ -28,7 +28,7 @@ export function mount(page) {
     events = (await api('/api/history?limit=' + el('limit').value, {signal})).events;
     setNumber(el('nAll'), events.length);
     Object.keys(CLS).forEach(k => setNumber(el('n' + k), events.filter(e => e.outcome === k).length));
-    if (events.length) el('span').textContent = `${when(events[events.length - 1].ts)} to ${when(events[0].ts)}`;
+    if (events.length) el('span').textContent = `${when(events[events.length - 1].ts)} to ${when(events[0].ts)}` + (TZ_LABEL ? ` (${TZ_LABEL})` : '');
     draw();
   });
   el('q').oninput = debounce(draw, 120);

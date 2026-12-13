@@ -15,6 +15,7 @@ from telebatch.bot.views import QUALITIES
 from telebatch.core.batchfile import batch_name, dump_batch, parse_batch
 from telebatch.core.models import Job, Run, State
 from telebatch.db.store import StoreError
+from telebatch.utils import clock
 from telebatch.utils.masking import mask
 from telebatch.utils.text import safe_name
 
@@ -132,7 +133,7 @@ async def submit(request: web.Request) -> web.Response:
     if quality not in QUALITIES:
         raise StoreError("Unknown quality.")
     owner = app.settings.owner_ids[0] if app.settings.owner_ids else 0
-    name = batch_name(str(data.get("name") or "")) if str(data.get("name") or "").strip() else time.strftime("Links %Y-%m-%d")
+    name = batch_name(str(data.get("name") or "")) if str(data.get("name") or "").strip() else clock.fmt(None, "Links %Y-%m-%d")
     run = await app.scheduler.submit(owner, name, parsed.items, quality, bool(data.get("force")))
     if app.client:
         await app.announce(run, f"🚀 {run.total} file(s) queued from the dashboard…")
@@ -263,12 +264,13 @@ async def system(request: web.Request) -> web.Response:
     app, s = app_of(request), app_of(request).settings
     info, totals, sync, last, users = await asyncio.gather(
         app.system(), app.store.totals(), app.sync.status(), app.store.get("backup:last", {}), app.access.users())
-    return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last,
+    return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last, clock=clock.describe(),
               users=[{"id": uid, "note": note} for uid, note in users.items()],
               sources=[src.name for src in app.sources.sources], cookies=bool(await app.store.get("secret:cookies")),
               settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
                         "ready_limit": s.ready_limit, "attempts": s.attempts, "split_mb": s.split_mb,
-                        "backup_hours": s.backup_hours, "auto_resume": s.auto_resume, "demo": s.demo})
+                        "backup_hours": s.backup_hours, "auto_resume": s.auto_resume, "timezone": clock.name(),
+                        "demo": s.demo})
 
 
 async def backup(request: web.Request) -> web.Response:

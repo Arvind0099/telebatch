@@ -1,4 +1,4 @@
-import {$, api, ask, copyText, debounce, esc, httpLink, icon, latest, setNumber, toast, when} from './core.js';
+import {$, TZ_LABEL, api, ask, copyText, debounce, esc, fullTime, httpLink, icon, latest, setNumber, toast, when} from './core.js';
 
 const PAGE = 25;
 
@@ -29,7 +29,7 @@ export function mount(page) {
     const d = await api(`/api/failures?q=${encodeURIComponent(st.q)}&reason=${encodeURIComponent(st.reason)}&open=${st.open ? 1 : 0}&offset=${st.offset}&limit=${PAGE}`, {signal});
     st.rows = d.failures;
     setNumber(el('nAll'), d.summary.total); el('nOpen').textContent = d.summary.unresolved.toLocaleString();
-    el('last').textContent = d.summary.last ? 'Last one ' + when(d.summary.last) : 'Nothing has failed.';
+    el('last').textContent = d.summary.last ? `Last one ${when(d.summary.last)} ${TZ_LABEL}`.trim() : 'Nothing has failed.';
     const max = Math.max(1, ...d.summary.reasons.map(r => r.count));
     el('reasons').innerHTML = d.summary.reasons.map(r => `<button class="rz" data-reason="${esc(r.reason)}" aria-pressed="${r.reason === st.reason}"><span class="nm clip" title="${esc(r.reason)}">${esc(r.reason)}</span><span class="n">${r.count.toLocaleString()}</span><span class="bar"><i style="width:${r.count / max * 100}%"></i></span></button>`).join('') || '<div class="sub">No failures recorded.</div>';
     el('active').hidden = !st.reason; el('active').textContent = st.reason + '  ✕';
@@ -39,7 +39,7 @@ export function mount(page) {
     el('list').innerHTML = d.failures.map(card).join('') || `<div class="tile empty"><b>${st.q || st.reason || st.open ? 'No failure matches' : 'No failures'}</b>${st.q || st.reason || st.open ? 'Clear the filters.' : 'Every file so far went through.'}</div>`;
   });
 
-  const report = f => [`${f.title}`, `Batch:   ${f.batch_name}`, `When:    ${new Date(f.ts * 1000).toISOString()}`, `Stage:   ${f.stage}`, `Reason:  ${f.reason}`, '', 'Link:', f.url,
+  const report = f => [`${f.title}`, `Batch:   ${f.batch_name}`, `When:    ${fullTime(f.ts)}`, `Stage:   ${f.stage}`, `Reason:  ${f.reason}`, '', 'Link:', f.url,
     ...(f.command ? ['', 'Command:', f.command] : []), ...(f.detail ? ['', 'Output:', f.detail] : [])].join('\n');
   const retry = async ids => { const r = await api('/api/failures/retry', {method: 'POST', body: {ids}}); toast(`${r.queued} file(s) queued`, 'ok'); load(); };
 

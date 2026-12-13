@@ -66,6 +66,7 @@ read too (real variables win). All problems are reported together at start-up.
 | Name | Default | Meaning |
 |---|---|---|
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `TIMEZONE` | `TZ`, else `UTC` | the zone of every time people read: log lines, the dashboard, bot messages, file names. A tz database name such as `Asia/Kolkata`, `Europe/Berlin`, `America/New_York`; abbreviations like `IST` are refused (ambiguous). Stored times stay UTC, so changing it changes no data |
 | `UPDATE_YTDLP` | `true` | container only: update yt-dlp on every start |
 
 ## How many slots?

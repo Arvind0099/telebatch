@@ -7,3 +7,5 @@ PyTgCrypto
 # Only used when MONGO_URI is set
 pymongo>=4.13,<5
 uvloop>=0.19; sys_platform != "win32"
+# Time zone data for TIMEZONE where the system has none (Windows, slim images)
+tzdata
