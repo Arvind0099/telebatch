@@ -4,7 +4,7 @@
 #
 #   pkg upgrade
 #   pkg install git
-#   git clone <your repository> ~/telebatch
+#   git clone https://github.com/Arvind0099/telebatch ~/telebatch
 #   bash ~/telebatch/deploy/termux/install.sh            # add --service to start it with Termux
 #
 # What it does: Termux packages (Python, ffmpeg, node for YouTube, a C

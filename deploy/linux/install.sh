@@ -3,7 +3,7 @@
 # existing install up to date. Running it again is safe: every step looks
 # first and changes only what is missing or old.
 #
-#   sudo git clone <your repository> /opt/telebatch
+#   sudo git clone https://github.com/Arvind0099/telebatch /opt/telebatch
 #   sudo /opt/telebatch/deploy/linux/install.sh
 #
 # What it does: system packages (Python 3.11+, ffmpeg, git), deno for

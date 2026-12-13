@@ -1,5 +1,3 @@
-<!-- Before publishing: replace every "YOUR_NAME/telebatch" (badges, clone commands, deploy buttons) with the real GitHub owner/repo. -->
-
 <div align="center">
 
 <img src="docs/images/banner.svg" width="420" alt="TeleBatch">
@@ -10,7 +8,7 @@
 
 <br><br>
 
-[![Tests](https://img.shields.io/github/actions/workflow/status/YOUR_NAME/telebatch/ci.yml?branch=main&style=for-the-badge&label=tests&logo=githubactions&logoColor=white)](https://github.com/YOUR_NAME/telebatch/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/github/actions/workflow/status/Arvind0099/telebatch/ci.yml?branch=main&style=for-the-badge&label=tests&logo=githubactions&logoColor=white)](https://github.com/Arvind0099/telebatch/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docs/DEPLOY.md#docker-compose-on-any-vps)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-8B5CF6?style=for-the-badge)](LICENSE)
@@ -87,7 +85,7 @@ No default passwords, private networks blocked at every redirect, secrets masked
 No Telegram account, no configuration: the demo runs the whole pipeline and the dashboard, and files land in a folder instead of a channel.
 
 ```bash
-git clone https://github.com/YOUR_NAME/telebatch && cd telebatch
+git clone https://github.com/Arvind0099/telebatch && cd telebatch
 pip install -r requirements.txt
 python -m telebatch demo
 ```
@@ -133,16 +131,16 @@ Set `TIMEZONE` (for example `Asia/Kolkata` or `Europe/Berlin`) to read every tim
 | ▲ **Vercel** | – | – | – | **can't run it** | [why not](docs/DEPLOY.md#why-not-vercel) |
 
 <p>
-<a href="https://heroku.com/deploy?template=https://github.com/YOUR_NAME/telebatch"><img src="https://www.herokucdn.com/deploy/button.svg" alt="Deploy to Heroku" height="32"></a>
+<a href="https://heroku.com/deploy?template=https://github.com/Arvind0099/telebatch"><img src="https://www.herokucdn.com/deploy/button.svg" alt="Deploy to Heroku" height="32"></a>
 &nbsp;
-<a href="https://render.com/deploy?repo=https://github.com/YOUR_NAME/telebatch"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
+<a href="https://render.com/deploy?repo=https://github.com/Arvind0099/telebatch"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
 </p>
 
 <details open>
 <summary><b>🐳 Docker on a VPS</b></summary>
 
 ```bash
-git clone https://github.com/YOUR_NAME/telebatch && cd telebatch
+git clone https://github.com/Arvind0099/telebatch && cd telebatch
 cp .env.example .env              # fill in the five values (+ ADMIN_PASSWORD)
 docker compose up -d --build
 docker compose logs -f
@@ -158,7 +156,7 @@ stop and continue afterwards. HTTPS with Caddy, MongoDB on the same server: [doc
 
 ```bash
 sudo apt-get install -y git
-sudo git clone https://github.com/YOUR_NAME/telebatch /opt/telebatch
+sudo git clone https://github.com/Arvind0099/telebatch /opt/telebatch
 sudo /opt/telebatch/deploy/linux/install.sh     # Python, ffmpeg, deno, a venv and a systemd service
 sudo nano /opt/telebatch/.env                   # the five values, ADMIN_PASSWORD
 sudo systemctl start telebatch
@@ -174,7 +172,7 @@ Run the script again at any time; `deploy/linux/update.sh` updates the code and 
 In PowerShell:
 
 ```powershell
-git clone https://github.com/YOUR_NAME/telebatch C:\telebatch; cd C:\telebatch
+git clone https://github.com/Arvind0099/telebatch C:\telebatch; cd C:\telebatch
 powershell -ExecutionPolicy Bypass -File deploy\windows\install.ps1   # finds or installs Python and ffmpeg
 notepad .env                                                          # the five values
 powershell -ExecutionPolicy Bypass -File deploy\windows\start.ps1
@@ -218,7 +216,7 @@ Install Termux from F-Droid or its GitHub releases, then:
 
 ```bash
 pkg upgrade && pkg install git
-git clone https://github.com/YOUR_NAME/telebatch ~/telebatch
+git clone https://github.com/Arvind0099/telebatch ~/telebatch
 bash ~/telebatch/deploy/termux/install.sh       # Python, ffmpeg, node, the packages (a few minutes, once)
 nano ~/telebatch/.env
 ```

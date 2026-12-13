@@ -51,7 +51,7 @@ plenty (512 MB works with `HEAVY_SLOTS=1`).
 2. Get TeleBatch and fill in the settings:
 
    ```bash
-   git clone <your repository> telebatch && cd telebatch
+   git clone https://github.com/Arvind0099/telebatch telebatch && cd telebatch
    cp .env.example .env
    nano .env
    ```
@@ -102,7 +102,7 @@ Debian as a systemd service, and does it again safely whenever you run it:
 
 ```bash
 sudo apt-get install -y git
-sudo git clone <your repository> /opt/telebatch
+sudo git clone https://github.com/Arvind0099/telebatch /opt/telebatch
 sudo /opt/telebatch/deploy/linux/install.sh
 sudo nano /opt/telebatch/.env          # the five values, ADMIN_PASSWORD
 sudo systemctl start telebatch
@@ -178,7 +178,7 @@ location / {
 Everything is in [deploy/windows](../deploy/windows). In PowerShell, in the
 TeleBatch folder:
 
-1. **Get TeleBatch.** With git: `git clone <your repository> C:\telebatch`. As a zip
+1. **Get TeleBatch.** With git: `git clone https://github.com/Arvind0099/telebatch C:\telebatch`. As a zip
    from GitHub: unpack it, then `Get-ChildItem -Recurse | Unblock-File` in the
    folder (Windows marks downloaded scripts and may refuse to run them).
 2. **Install:**
@@ -283,7 +283,8 @@ is plain HTTP: a strong `ADMIN_PASSWORD`, or HTTPS through Caddy for Windows
 ## Heroku
 
 Heroku runs the Docker image (`heroku.yml`, container stack). Deploy with the
-button (replace `YOUR_NAME/YOUR_REPO` with your public repository):
+button in the README. For a fork of your own, put this in its README (with your
+fork in place of `YOUR_NAME/YOUR_REPO`; the repository must be public):
 
 ```markdown
 [![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://www.heroku.com/deploy?template=https://github.com/YOUR_NAME/YOUR_REPO)
@@ -332,7 +333,8 @@ What to know (<https://devcenter.heroku.com/articles/dyno-types>):
 ## Render
 
 [render.yaml](../render.yaml) is a Blueprint for a Docker web service. Deploy with
-the button (replace `YOUR_NAME/YOUR_REPO`):
+the button in the README; for a fork of your own (with your fork in place of
+`YOUR_NAME/YOUR_REPO`):
 
 ```markdown
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/YOUR_NAME/YOUR_REPO)
@@ -367,7 +369,7 @@ F-Droid or its GitHub releases (the Google Play build is experimental), then:
 ```bash
 pkg upgrade
 pkg install git
-git clone <your repository> ~/telebatch
+git clone https://github.com/Arvind0099/telebatch ~/telebatch
 bash ~/telebatch/deploy/termux/install.sh
 nano ~/telebatch/.env
 ```
