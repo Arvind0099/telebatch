@@ -26,6 +26,23 @@ class UnsupportedURL(PermanentError):
     """This source can't handle the link — the next matching one may."""
 
 
+class Deferred(Exception):
+    """Not a failure: a site refuses this SERVER for now (YouTube blocking
+    the server's IP address), not the link. The job goes back to the queue
+    uncounted and every link with the same `key` (Source.hold_key) waits
+    BLOCK_WAIT_MINUTES; the rest of the batch goes on.
+
+    Deliberately not a JobError: it must never be retried, failed or
+    counted (its detail often says "HTTP Error 403", which is_permanent()
+    would take for a failure). `site` and `reason` are shown to people;
+    `detail` is masked tool output for the log."""
+
+    def __init__(self, key: str, reason: str, detail: str = "", command: str = "", site: str = ""):
+        super().__init__(reason)
+        self.key, self.reason, self.detail, self.command = key, reason, detail, command
+        self.site = site or key
+
+
 # Tool messages that mean "don't retry". Add to this list rather than
 # raising the number of attempts.
 _PERMANENT = re.compile(

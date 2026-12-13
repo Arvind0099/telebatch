@@ -23,6 +23,7 @@ export function mount(page) {
       <div><span class="label">CPU</span><b id="cpu">–</b></div><div><span class="label">Processes</span><b id="procs">–</b></div><span class="grow"></span>
       <span class="sub"><span class="dot" id="live"></span> <span id="stamp">Connecting…</span></span></div>
   </section>
+  <div id="holds"></div>
   <div class="head"><h2>Batches</h2><button class="btn pri" id="add">${icon('plus')} New batch</button></div>
   <div id="runs"></div>
   <div id="doneBox" hidden><div class="head"><h2>Just finished</h2></div><div class="tile list" id="done"></div></div>`;
@@ -57,7 +58,7 @@ export function mount(page) {
     const name = $('.name', el); name.textContent = j.title; name.title = j.url;
     const active = j.state === 'downloading' || j.state === 'uploading';
     $('.meta', el).textContent = active ? [j.phase, j.percent ? j.percent + '%' : '', j.total ? `${size(j.done)} of ${size(j.total)}` : j.done ? size(j.done) : '',
-      j.speed ? size(j.speed) + '/s' : '', j.eta ? span(j.eta) + ' left' : ''].filter(Boolean).join(' · ') : (j.lane === 'light' ? 'Document' : 'Media');
+      j.speed ? size(j.speed) + '/s' : '', j.eta ? span(j.eta) + ' left' : ''].filter(Boolean).join(' · ') : (j.state === 'queued' && j.phase) || (j.lane === 'light' ? 'Document' : 'Media');
     $('.bar>i', el).style.width = (active ? j.percent : j.state === 'ready' ? 100 : 0) + '%';
     const st = $('.st', el); st.className = 'chip st ' + cls;
     st.lastElementChild.textContent = label;
@@ -107,6 +108,7 @@ export function mount(page) {
     spark(memory);
     $('#up', page).textContent = span(s.uptime); $('#disk', page).textContent = s.disk_free_gb + ' GB';
     $('#cpu', page).textContent = Math.round(s.cpu) + '%'; $('#procs', page).textContent = s.processes;
+    holds(d.holds || []);
     if (!d.runs.length) {
       if (!$('.empty', runsBox)) runsBox.innerHTML = `<div class="tile panel empty"><b>All quiet</b>Send a batch file to the bot, or add links here.</div>`;
     } else {
@@ -119,6 +121,17 @@ export function mount(page) {
       el.innerHTML = `<span class="grow clip"><b>${esc(r.name)}</b></span>` + [['uploaded', 'ok'], ['existing', 'info'], ['failed', 'bad'], ['cancelled', 'warn']]
         .filter(([k]) => r.counts[k]).map(([k, cls]) => `<span class="chip ${cls}">${r.counts[k]} ${k === 'existing' ? 'known' : k}</span>`).join('') + `<span class="sub">${when(r.finished)}</span>`;
     });
+  }
+
+  /* A site that refuses this server: its links wait, nothing fails. */
+  function holds(list) {
+    const box = $('#holds', page);
+    const html = list.map(h => {
+      const mins = Math.max(1, Math.round(h.left / 60));
+      return `<div class="tile banner"><span class="gl warn">${icon('alert')}</span><div class="grow"><b>${esc(h.site)} refuses this server</b>
+        <div class="sub">${h.held.toLocaleString()} link(s) wait, ${mins} min left${h.streak > 1 ? ` (wait ${h.streak} in a row)` : ''}. Nothing is marked failed; the other links go on. A restart usually gets the server another IP address.</div></div></div>`;
+    }).join('');
+    if (box.innerHTML !== html) box.innerHTML = html;
   }
 
   /* Live: the server sends a message whenever something changed. */

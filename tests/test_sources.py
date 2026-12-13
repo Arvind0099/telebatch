@@ -5,18 +5,19 @@ import subprocess
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from aiohttp import web
 
 from telebatch.config import live_specs
-from telebatch.core.errors import JobError, PermanentError, UnsupportedURL
+from telebatch.core.errors import Deferred, JobError, PermanentError, UnsupportedURL, is_permanent
 from telebatch.core.live import LiveSettings, Runtime
 from telebatch.core.models import Job, Lane, Outcome
 from telebatch.core.scheduler import Scheduler
-from telebatch.sources import FetchContext, Registry
+from telebatch.sources import FetchContext, Registry, ytdlp
 from telebatch.sources.base import canonical_url
 from telebatch.sources.direct import DirectSource
-from telebatch.sources.ytdlp import YtDlpSource, format_selector, youtube_id
+from telebatch.sources.ytdlp import YtDlpSource, format_selector, is_youtube, youtube_id
 from telebatch.storage import media
 from telebatch.storage.local import LocalStorage
 from telebatch.utils import proc
@@ -25,6 +26,31 @@ from tests.helpers import SETTINGS, CoreTest, links
 
 FFMPEG = shutil.which("ffmpeg")
 BODY = bytes(range(256)) * 8000  # ~2 MB
+YOUTUBE = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+# What yt-dlp prints when YouTube's player API refuses the server's IP.
+REFUSED = proc.ProcResult(1, "[youtube] dQw4w9WgXcQ: Downloading player API JSON", (
+    "WARNING: [youtube] dQw4w9WgXcQ: Unable to download API page: HTTP Error 403: Forbidden --password hunter22\n"
+    "WARNING: Only images are available for download. use --list-formats to see them\n"
+    "ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available. Use --list-formats for a list of available formats"))
+TRANSIENT = proc.ProcResult(1, "", "ERROR: unable to download video data: <urlopen error timed out>")
+
+
+def works(ctx):
+    (ctx.work_dir / "media.mp4").write_bytes(b"video")
+    return proc.ProcResult(0, "", "")
+
+
+def scripted(ctx, *results):
+    """ctx.run answers with these, one per run (the last one repeats)."""
+    calls = []
+
+    async def run(argv, on_line=None):
+        calls.append(list(argv))
+        ctx.job.command = " ".join(argv)
+        result = results[min(len(calls), len(results)) - 1]
+        return result(ctx) if callable(result) else result
+    ctx.run = run
+    return calls
 
 
 class SourceTest(CoreTest):
@@ -185,6 +211,136 @@ class SourceTest(CoreTest):
         self.assertIn("404", caught.exception.reason)
         with self.assertRaises(UnsupportedURL):
             await YtDlpSource().fetch(self.context(f"{self.base}/page"))
+
+    # ── YouTube refusing the server, rejected cookies ──────────────────
+    def client_args(self, argv):
+        if "--extractor-args" not in argv:
+            return ""
+        at = argv.index("--extractor-args")
+        self.assertLess(at, argv.index("--"), "options go before the link separator")
+        return argv[at + 1]
+
+    async def test_refused_then_fallback_clients_work(self):
+        ctx = self.context(YOUTUBE)
+        calls = scripted(ctx, REFUSED, works)
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING") as logged:
+            got = await YtDlpSource().fetch(ctx)
+        self.assertEqual(got.path.read_bytes(), b"video")
+        self.assertEqual([self.client_args(c) for c in calls], ["", "youtube:player_client=tv_samsung,web_embedded"])
+        self.assertEqual(calls[1][-2:], ["--", YOUTUBE])
+        self.assertTrue(ctx.job.hints["yt_fallback"])
+        self.assertIn("once more with tv_samsung,web_embedded", logged.output[0])
+
+    async def test_refused_twice_goes_back_to_the_queue(self):
+        ctx = self.context(YOUTUBE)
+        ctx.cookies_file = self.folder / "c.txt"
+        calls = scripted(ctx, REFUSED)
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING"):
+            with self.assertRaises(Deferred) as caught:
+                await YtDlpSource().fetch(ctx)
+        d = caught.exception
+        self.assertEqual((d.key, d.site, len(calls)), ("youtube", "YouTube", 2))
+        self.assertIn("even with the cookies", d.reason)
+        self.assertLessEqual(len(d.detail), 600)
+        self.assertNotIn("hunter22", d.detail)
+        self.assertIn("API page", d.detail)
+        # Its next try (after the wait) starts with the fallback clients: one run.
+        calls = scripted(ctx, REFUSED)
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING"), self.assertRaises(Deferred):
+            await YtDlpSource().fetch(ctx)
+        self.assertEqual([self.client_args(c) for c in calls], ["youtube:player_client=tv_samsung,web_embedded"])
+
+    async def test_refused_without_waiting_fails_clearly(self):
+        ctx = self.context(YOUTUBE, block_wait_minutes=0, youtube_fallback_clients="")
+        calls = scripted(ctx, REFUSED)
+        with self.assertRaises(PermanentError) as caught:
+            await YtDlpSource().fetch(ctx)
+        self.assertEqual((caught.exception.reason, len(calls)), (ytdlp.REFUSED_REASON, 1), "no fallback clients: no second run")
+
+    async def test_the_second_try_reads_live_clients_and_keeps_the_headers(self):
+        ctx = self.context(YOUTUBE)
+        live, stored = LiveSettings(live_specs(ctx.settings)), {}
+
+        async def save(key, value):
+            stored[key] = value
+        live.attach_store(lambda: stored, save, stored.pop)
+        await live.set("youtube_fallback_clients", "mweb")
+        headers = SimpleNamespace(headers_for=lambda user_id, url: {"Authorization": "Bearer t-0123456789"})
+        ctx = replace(ctx, settings=Runtime(ctx.settings, live), variables=headers)
+        calls = scripted(ctx, REFUSED, works)
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING"):
+            await YtDlpSource().fetch(ctx)
+        self.assertEqual([self.client_args(c) for c in calls], ["", "youtube:player_client=mweb"])
+        conf = str((ctx.work_dir / ".vars.conf").resolve())
+        for argv in calls:  # the variables' headers go with both runs, never on the command line
+            self.assertEqual(argv[argv.index("--config-locations") + 1], conf)
+            self.assertNotIn("t-0123456789", " ".join(argv))
+
+    async def test_refused_without_fallback_clients_waits_at_once(self):
+        ctx = self.context(YOUTUBE, youtube_fallback_clients="")
+        calls = scripted(ctx, REFUSED)
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING"), self.assertRaises(Deferred) as caught:
+            await YtDlpSource().fetch(ctx)
+        self.assertEqual((len(calls), self.client_args(calls[0])), (1, ""))
+        self.assertNotIn("cookies", caught.exception.reason, "none were sent")
+        self.assertNotIn("yt_fallback", ctx.job.hints)
+
+    async def test_the_fallback_run_may_fail_otherwise(self):
+        ctx = self.context(YOUTUBE)
+        calls = scripted(ctx, REFUSED, proc.ProcResult(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot"))
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING"), self.assertRaises(PermanentError) as caught:
+            await YtDlpSource().fetch(ctx)
+        self.assertEqual((caught.exception.reason, len(calls)), (ytdlp.SIGN_IN_REASON, 2))
+
+    async def test_a_transient_retry_keeps_the_fallback(self):
+        ctx = self.context(YOUTUBE)
+        scripted(ctx, REFUSED, TRANSIENT)
+        with self.assertLogs("telebatch.sources.ytdlp", "WARNING"), self.assertRaises(JobError) as caught:
+            await YtDlpSource().fetch(ctx)
+        self.assertFalse(is_permanent(caught.exception), "the scheduler retries it")
+        calls = scripted(ctx, works)
+        await YtDlpSource().fetch(ctx)
+        self.assertEqual(self.client_args(calls[0]), "youtube:player_client=tv_samsung,web_embedded")
+
+    async def test_nothing_else_changed(self):
+        cases = (
+            (YOUTUBE, "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies", "YouTube wants a sign-in"),
+            (YOUTUBE, "ERROR: unable to download video data: HTTP Error 403: Forbidden", "the server refused access (403)"),
+            ("https://vimeo.com/1", REFUSED.err, "the server refused access (403)"),
+        )
+        for url, err, reason in cases:
+            ctx = self.context(url)
+            calls = scripted(ctx, proc.ProcResult(1, "", err))
+            with self.assertRaises(JobError) as caught:
+                await YtDlpSource().fetch(ctx)
+            self.assertIn(reason, caught.exception.reason, err)
+            self.assertTrue(is_permanent(caught.exception), err)
+            self.assertEqual((len(calls), self.client_args(calls[0])), (1, ""), "no second run, no other clients")
+
+    async def test_rejected_cookies_are_reported_as_such(self):
+        for err in ("WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely "
+                    "been rotated in the browser as a security measure\nERROR: [youtube] x: Sign in to confirm "
+                    "you're not a bot", REFUSED.err + "\nWARNING: cookies are no longer valid"):
+            ctx = self.context(YOUTUBE)
+            told = []
+            ctx.cookies_rejected = lambda: told.append(1)
+            # The warning is early in stdout; the error tail alone would miss it.
+            calls = scripted(ctx, proc.ProcResult(1, err.split("\n")[0], err.split("\n", 1)[1]))
+            with self.assertRaises(PermanentError) as caught:
+                await YtDlpSource().fetch(ctx)
+            self.assertEqual((caught.exception.reason, told, len(calls)), (ytdlp.REJECTED_REASON, [1], 1))
+
+    def test_hold_keys(self):
+        source = YtDlpSource()
+        for url in (YOUTUBE, "https://youtu.be/dQw4w9WgXcQ", "https://m.youtube.com/@channel",
+                    "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"):
+            self.assertEqual(source.hold_key(url), "youtube", url)
+            self.assertTrue(is_youtube(url))
+        for url in ("https://notyoutube.com/watch?v=dQw4w9WgXcQ", "https://vimeo.com/1", "http://[bad"):
+            self.assertEqual(source.hold_key(url), "", url)
+        registry = Registry.discover()
+        self.assertEqual((registry.hold_key(YOUTUBE), registry.hold_key("https://x/a.pdf")), ("youtube", ""))
+        self.assertNotIn("--extractor-args", source.command(self.context("https://vimeo.com/1")))
 
     async def test_ytdlp_is_killed_on_cancel(self):
         ctx = self.context(f"{self.base}/slow")

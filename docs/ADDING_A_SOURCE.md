@@ -18,6 +18,7 @@ class MySite(Source):
 | `lane(url)` | no | `Lane.LIGHT` for small files; default `HEAVY` |
 | `identity(url)` | no | two links with the same identity are the same file. Use the site's own id if it has one |
 | `variables` | no | a tuple of `VarSpec`: tokens or keys this source needs (see below) |
+| `hold_key(url)` | no | links with the same key wait together while their site refuses this server (see `Deferred`); default `""`, never held |
 
 `score`, `lane` and `identity` see the link as written, with its `{{NAME}}` placeholders;
 only `fetch` gets it filled in (`ctx.url`).
@@ -34,6 +35,7 @@ only `fetch` gets it filled in (`ctx.url`).
 | `await ctx.run([...])` | run a program: timeouts, kill on cancel and the failure log are taken care of |
 | `ctx.progress.start("Downloading")`, `.update(done, total)`, `.set(percent)` | the live card |
 | `ctx.cookies_file` | a private copy of the owner's cookies, or `None` |
+| `ctx.cookies_rejected()` | call when the site says the cookies are no longer valid: the dashboard and `/cookies` show it |
 | `ctx.settings` | limits and timeouts, live: `/control` may change them while the bot runs. Read a value where you use it (`ctx.settings.max_file_mb`), once per decision, never into a module constant |
 
 Raise
@@ -43,6 +45,7 @@ Raise
 | `JobError("reason")` | try again (`ATTEMPTS` times, with growing pauses) |
 | `PermanentError("reason")` | trying again is pointless |
 | `UnsupportedURL("reason")` | not mine after all: the next source may try |
+| `Deferred(key, "reason")` | the site refuses this *server* for now, not the link (`core.errors`). Not a failure: the file goes back to the queue uncounted and links with this `hold_key` wait `BLOCK_WAIT_MINUTES`. Raise it only for an answer that means exactly that |
 
 The reason is shown to people; put tool output into the second argument (`detail`).
 

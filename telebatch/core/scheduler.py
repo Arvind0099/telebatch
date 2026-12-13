@@ -21,22 +21,28 @@ Rules
 * Slot counts are live settings, read on every dispatch: a raise starts
   waiting work at once (the change calls `wake()`), a lowering lets running
   work finish and only holds back new starts. Nothing running is stopped.
+* A site that refuses the SERVER (Deferred) ends nothing: the job goes back
+  to the queue uncounted and that site's links wait aside (`_held`) until a
+  timer of their own (there is no polling) or a download of it that works.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 import shutil
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 
 from telebatch.config import Settings
-from telebatch.core.errors import JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
+from telebatch.core.errors import Deferred, JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
+from telebatch.core.holds import Holds
 from telebatch.core.live import Runtime
 from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
 from telebatch.core.variables import Variables
@@ -51,6 +57,10 @@ LOG = logging.getLogger("telebatch.scheduler")
 
 ADMIT_CHUNK = 400
 KEEP_FINISHED = 20
+
+
+def _nothing() -> None:
+    pass
 
 
 class LaneQueue:
@@ -86,8 +96,10 @@ class LaneQueue:
 class Scheduler:
     def __init__(self, settings: Settings | Runtime, store: Store, sources: Registry, storage: Storage,
                  http: aiohttp.ClientSession,
-                 cookies: Callable[[Path], Awaitable[Path | None]] | None = None,
+                 cookies: Callable[[Path], Awaitable[Any]] | None = None,
                  variables: Variables | None = None):
+        """`cookies(work_dir)` gives a job its private copy of the jar: None,
+        or an object with `.path` and `.rejected()` (cookies.CookieGrant)."""
         self.settings, self.store, self.sources, self.storage = settings, store, sources, storage
         self._http, self._cookies = http, cookies
         self.variables = variables                  # {{NAME}} in links, automatic headers
@@ -109,6 +121,12 @@ class Scheduler:
         self._wake = asyncio.Event()
         self._stopping = False
         self._loop_task: asyncio.Task | None = None
+        # Sites refusing the server: their links wait aside, with a timer each.
+        self.holds = Holds()
+        self.on_hold: list[Callable[[int, Deferred, int], Awaitable[None]]] = []  # (user, why, minutes)
+        self._held: dict[str, list[Job]] = {}
+        self._hold_why: dict[str, Deferred] = {}   # the last refusal per site
+        self._hold_timers: dict[str, asyncio.TimerHandle] = {}
 
     # ── life cycle ──────────────────────────────────────────────────
     async def start(self) -> None:
@@ -121,6 +139,9 @@ class Scheduler:
         if self._stopping:
             return
         self._stopping = True
+        for timer in self._hold_timers.values():
+            timer.cancel()  # held jobs are 'queued' in the database already
+        self._hold_timers.clear()
         running = [*self._tasks.values(), *self._admitting]
         for task in running:
             task.cancel()
@@ -313,6 +334,8 @@ class Scheduler:
                 job = queue.pop()
                 if job is None:
                     break
+                if self._holding(job):
+                    continue
                 if job.file_id in self._active_files:
                     self._parked.setdefault(job.file_id, []).append(job)
                     continue
@@ -368,6 +391,8 @@ class Scheduler:
             self._ready_count += 1
         except asyncio.CancelledError:
             raise
+        except Deferred as d:  # not a failure: before the generic handler
+            await self._defer(job, d)
         except Exception as e:
             if not isinstance(e, JobError):
                 LOG.exception("Unexpected error while fetching %s", job.title)
@@ -384,21 +409,23 @@ class Scheduler:
             for attempt in range(1, attempts + 1):
                 work_dir = self._work_dir(job)
                 await in_thread(_fresh_dir, work_dir)
-                context = FetchContext(job, work_dir, self.settings, self._http,
-                                       await self._cookies(work_dir) if self._cookies else None,
-                                       filled_url=url, variables=self.variables)
+                grant = await self._cookies(work_dir) if self._cookies else None
+                context = FetchContext(job, work_dir, self.settings, self._http, grant.path if grant else None,
+                                       filled_url=url, variables=self.variables,
+                                       cookies_rejected=grant.rejected if grant else _nothing)
                 limit = self.settings.job_timeout + 60  # a safety net; ctx.run stops a program first
                 try:
                     async with asyncio.timeout(limit):
                         fetched = await source.fetch(context)
                     if not fetched.path.is_file() or not fetched.path.stat().st_size:
                         raise JobError("finished, but produced no file", "", job.command)
+                    self._worked(source, job)
                     return fetched, source.name
                 except UnsupportedURL as e:
                     last = e
                     break  # the next source may know it
-                except asyncio.CancelledError:
-                    raise
+                except (asyncio.CancelledError, Deferred):
+                    raise  # a Deferred is neither retried nor handed to the next source
                 except Exception as e:
                     last = e
                     if is_permanent(e) or attempt == attempts:
@@ -562,6 +589,151 @@ class Scheduler:
         except Exception:
             LOG.exception("Batch callback failed")
 
+    # ── sites that refuse the server ────────────────────────────────
+    def _hold_wait(self) -> float:
+        """Seconds the links of a refusing site wait (read when used)."""
+        return self.settings.block_wait_minutes * 60
+
+    def _holding(self, job: Job) -> bool:
+        """Dispatcher (no awaits): while its site refuses the server, a job
+        waits aside instead of taking a slot. Costs nothing while no site
+        does."""
+        if not self.holds.active():
+            return False
+        if "hold_key" not in job.hints:
+            job.hints["hold_key"] = self.sources.hold_key(job.url)
+        key = job.hints["hold_key"]
+        if not key or not self.holds.waiting(key):
+            return False
+        self._park_held(job, key)
+        if self.holds.tell(key, job.user_id):
+            self._tell(job.user_id, key)
+        return True
+
+    def _site(self, key: str) -> str:
+        why = self._hold_why.get(key)
+        return why.site if why else key
+
+    def _park_held(self, job: Job, key: str) -> None:
+        job.hints["held"] = key
+        job.progress.start(f"Waiting — {self._site(key)} refuses the server")
+        self._held.setdefault(key, []).append(job)
+
+    def _tell(self, user_id: int, key: str) -> None:
+        """Once per user and streak (Holds decides): in the background."""
+        why = self._hold_why.get(key)
+        if not why:
+            return
+        minutes = max(1, round(self.holds.left(key) / 60))
+        for callback in self.on_hold:
+            self._spawn(self._notify_hold(callback, user_id, why, minutes))
+
+    async def _defer(self, job: Job, d: Deferred) -> None:
+        """The site refuses this server, not the link: back to the queue,
+        uncounted. Nothing is closed, settled, recorded or failed: the job
+        has not ended. Everything up to the first await happens at once —
+        the wait starts and the job is put aside — so the dispatcher can't
+        hand out this job or another link of that site in between."""
+        wait = self._hold_wait()
+        if not wait:  # waiting is switched off: a clear failure instead
+            await self._fail(job, PermanentError(f"{d.site}: {d.reason}", d.detail, d.command or job.command))
+            return
+        if self._stopping or job.outcome is not None:
+            return  # stopping: the saved queue is what the next start continues
+        streak = self.holds.streak(d.key)
+        tell = self.holds.refused(d.key, job.user_id, wait)
+        self._hold_why[d.key] = d
+        job.command = d.command or job.command
+        self._park_held(job, d.key)  # _unhold leaves it there until this task has ended
+        self._free_file(job)         # no outcome: jobs parked on this file line up again (and are held)
+        self._arm(d.key)
+        minutes = max(1, round(self.holds.left(d.key) / 60))
+        if self.holds.streak(d.key) != streak:
+            LOG.warning("%s refuses this server: its links wait %d min (wait %d in a row). %s. %s (%s) is back "
+                        "in the queue", d.site, minutes, self.holds.streak(d.key), job.position, job.title, job.batch_name)
+        else:
+            LOG.warning("%s refuses this server (%d min left): %s. %s (%s) is back in the queue",
+                        d.site, minutes, job.position, job.title, job.batch_name)
+        if tell:
+            self._tell(job.user_id, d.key)
+        try:
+            await self._clean(job)
+            await self.store.queue_waiting(job)  # a hard kill now is not this job's crash
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("Could not mark %s as waiting", job.title)
+        finally:
+            if job.outcome is None:
+                job.state = State.QUEUED
+
+    @staticmethod
+    async def _notify_hold(callback, user_id: int, d: Deferred, minutes: int) -> None:
+        try:
+            await callback(user_id, d, minutes)
+        except Exception:
+            LOG.exception("Hold callback failed")
+
+    def _arm(self, key: str) -> None:
+        """No polling timer here: the wait ends by a timer of its own."""
+        old = self._hold_timers.pop(key, None)
+        if old:
+            old.cancel()
+        if self._stopping:
+            return
+        self._hold_timers[key] = asyncio.get_running_loop().call_later(self.holds.left(key) + 1, self._unhold, key)
+
+    def _unhold(self, key: str) -> None:
+        """The wait is over: held jobs go back to the front of their lines,
+        in their old order. Jobs cancelled meanwhile are skipped. A job whose
+        own task is still putting it aside stays until that task has ended
+        (its slot and its folder are still in use): then this runs again."""
+        if self._stopping:
+            return
+        if self.holds.waiting(key):  # woke a moment early, or a new wait began
+            self._arm(key)
+            return
+        timer = self._hold_timers.pop(key, None)
+        if timer:
+            timer.cancel()
+        back = []
+        for job in self._held.pop(key, []):
+            if job.outcome is not None:
+                continue
+            task = self._tasks.get(job.id)
+            if task is None:
+                back.append(job)
+            else:
+                self._held.setdefault(key, []).append(job)
+                task.add_done_callback(lambda _task, key=key: self._unhold(key))
+        for job in reversed(back):
+            job.hints.pop("held", None)
+            job.progress.start("")
+            self._waiting[job.lane].push(job, front=True)
+        if back:
+            LOG.info("%s: %d waiting link(s) try again", self._site(key), len(back))
+        self._wake.set()
+
+    def _worked(self, source, job: Job) -> None:
+        """A download of a held site worked: its links need not wait."""
+        try:
+            key = source.hold_key(job.url)
+        except Exception:
+            return
+        if key and self.holds.worked(key):
+            LOG.info("%s works again: its links no longer wait", self._site(key))
+            self._unhold(key)
+
+    def holds_view(self) -> list[dict]:
+        """Sites whose links wait now, for the dashboard (`left` in seconds,
+        `until` as Unix seconds)."""
+        out = []
+        for key in self.holds.active():
+            out.append({"key": key, "site": self._site(key), "streak": self.holds.streak(key),
+                        "left": math.ceil(self.holds.left(key)), "until": round(self.holds.ends(key)),
+                        "held": sum(job.outcome is None for job in self._held.get(key, []))})
+        return out
+
     # ── cancelling ──────────────────────────────────────────────────
     async def cancel_run(self, run_id: str) -> int:
         run = self.runs.get(run_id)
@@ -595,7 +767,9 @@ class Scheduler:
     # ── looking in ──────────────────────────────────────────────────
     def slots(self) -> dict:
         busy = Counter(job.lane for job in self._downloading.values())
-        out = {lane.value: {"busy": busy[lane], "limit": self._limit(lane), "waiting": len(self._waiting[lane])}
+        held = Counter(job.lane for jobs in self._held.values() for job in jobs if job.outcome is None)
+        out = {lane.value: {"busy": busy[lane], "limit": self._limit(lane),
+                            "waiting": len(self._waiting[lane]) + held[lane]}
                for lane in Lane}
         out["upload"] = {"busy": len(self._uploading), "limit": self.settings.upload_slots,
                          "waiting": self._ready_count}

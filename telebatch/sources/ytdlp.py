@@ -2,10 +2,19 @@
 
 yt-dlp runs as a child process: an hour of merging can't freeze the bot,
 its memory is given back when it ends, and a cancel kills it at once.
+
+YouTube refusing the SERVER ("Unable to download API page: HTTP Error 403":
+its player API blocks this IP address, not the link or the cookies) is no
+failure. One more run at once with other player clients
+(YOUTUBE_FALLBACK_CLIENTS); refused again, the job goes back to the queue
+uncounted (Deferred) and YouTube links wait BLOCK_WAIT_MINUTES. Failing them
+as an ordinary 403 once failed a whole batch within minutes, and the stream
+of requests kept the address flagged.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -13,14 +22,35 @@ from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from telebatch.core.errors import JobError, PermanentError, UnsupportedURL
+from telebatch.core.errors import Deferred, JobError, PermanentError, UnsupportedURL
 from telebatch.sources.base import FetchContext, Fetched, Source, canonical_url, extension
+from telebatch.utils import proc
 from telebatch.utils.aio import in_thread
 from telebatch.utils.masking import mask
 from telebatch.utils.net import BlockedURL, check_host
 
+LOG = logging.getLogger("telebatch.sources.ytdlp")
+
 _MARK = "tbprogress:"
 _YOUTUBE = re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$", re.I)
+
+HOLD_KEY = "youtube"
+FALLBACK = "yt_fallback"  # job hint: this job runs with the fallback player clients
+_REFUSED = "unable to download api page: http error 403"  # YouTube's player API refuses the server's IP
+_REJECTED = "cookies are no longer valid"                 # YouTube refused the jar that was sent
+REJECTED_REASON = ("YouTube rejected the cookies (rotated or signed out) — export them again from a private "
+                   "window and upload them (/cookies or the dashboard)")
+SIGN_IN_REASON = "YouTube wants a sign-in — the owner can upload cookies (/cookies or the dashboard)"
+REFUSED_REASON = "YouTube refuses this server's IP (403) — a restart usually gets another one"
+
+# Looked for before _REASONS, in this order, over all of the run's output.
+# YouTube prints "Sign in to confirm" also when it refuses a jar that WAS
+# sent: "no longer valid" first, or the owner is told to upload cookies just
+# after uploading them. Both come before the plain 403.
+_COOKIE_REASONS = (
+    (_REJECTED, REJECTED_REASON),
+    ("sign in to confirm", SIGN_IN_REASON),
+)
 
 # yt-dlp error text → what to tell the user
 _REASONS = (
@@ -38,6 +68,13 @@ _REASONS = (
     ("Unable to download webpage", "the page could not be opened"),
     ("ffmpeg is not installed", "ffmpeg is missing on the server"),
 )
+
+
+def is_youtube(url: str) -> bool:
+    try:
+        return bool(_YOUTUBE.search(urlsplit(url).hostname or ""))
+    except ValueError:
+        return False
 
 
 def youtube_id(url: str) -> str:
@@ -72,6 +109,9 @@ class YtDlpSource(Source):
         video = youtube_id(url)
         return f"youtube:{video}" if video else canonical_url(url)
 
+    def hold_key(self, url: str) -> str:
+        return HOLD_KEY if is_youtube(url) else ""
+
     def command(self, ctx: FetchContext, extra: Sequence[str] = ()) -> list[str]:
         s = ctx.settings
         argv = [
@@ -95,6 +135,9 @@ class YtDlpSource(Source):
             argv += ["--max-filesize", f"{largest}M"]
         if ctx.cookies_file:
             argv += ["--cookies", str(ctx.cookies_file.resolve())]
+        clients = s.youtube_fallback_clients  # live: read when used
+        if clients and ctx.job.hints.get(FALLBACK) and is_youtube(ctx.url):
+            argv += ["--extractor-args", f"youtube:player_client={clients}"]
         return [*argv, *extra, "--", ctx.url]  # "--": a link can never become an option
 
     @staticmethod
@@ -122,8 +165,10 @@ class YtDlpSource(Source):
         ctx.progress.start("Downloading")
         extra = await in_thread(self.header_config, ctx.work_dir, ctx.headers_for())
         result = await ctx.run(self.command(ctx, extra), on_line=lambda line: self._on_line(ctx, line))
+        if not result.ok and _refused(ctx, result):
+            result = await self._server_refused(ctx, result, extra)
         if not result.ok:
-            raise self._error(result.tail(3000), ctx)
+            raise _cookie_error(ctx, result) or self._error(result.tail(3000), ctx)
         found = self._result(ctx.work_dir)
         if not found:
             if "File is larger than max-filesize" in result.out:
@@ -132,6 +177,30 @@ class YtDlpSource(Source):
         target = ctx.target(found.suffix)
         found.replace(target)
         return Fetched(target)
+
+    async def _server_refused(self, ctx: FetchContext, result: proc.ProcResult,
+                              extra: Sequence[str] = ()) -> proc.ProcResult:
+        """YouTube's player API refused this server's IP. Once more at once,
+        in the same slot, with other player clients (they often still get
+        the video); kept on the job, so a later retry of it uses them too.
+        Refused again: Deferred (back to the queue, uncounted), or with
+        BLOCK_WAIT_MINUTES=0 a clear failure. Returns the run that did not
+        hit the refusal (it may still have failed otherwise)."""
+        clients = ctx.settings.youtube_fallback_clients
+        if clients and not ctx.job.hints.get(FALLBACK):
+            ctx.job.hints[FALLBACK] = True
+            LOG.warning("YouTube refused the player API for %s (403), once more with %s | %s",
+                        ctx.job.title, clients, ctx.job.command)
+            ctx.progress.start("Downloading")
+            result = await ctx.run(self.command(ctx, extra), on_line=lambda line: self._on_line(ctx, line))
+            if result.ok or not _refused(ctx, result):
+                return result
+        tail = mask(result.tail(600))
+        if ctx.settings.block_wait_minutes <= 0:
+            raise PermanentError(REFUSED_REASON, mask(result.tail(3000)), ctx.job.command)
+        LOG.warning("%s goes back to the queue | %s", ctx.job.title, tail)
+        reason = f"HTTP 403{' even with the cookies' if ctx.cookies_file else ''}: it blocks the server's IP, not your links"
+        raise Deferred(HOLD_KEY, reason, tail, ctx.job.command, site="YouTube")
 
     @staticmethod
     def _on_line(ctx: FetchContext, line: str) -> None:
@@ -163,3 +232,31 @@ class YtDlpSource(Source):
         errors = [line for line in output.splitlines() if line.startswith("ERROR")]
         reason = re.sub(r"^ERROR:\s*(?:\[[^\]]+\]\s*)?", "", errors[-1]) if errors else "yt-dlp failed"
         return JobError(mask(reason)[:160], detail, ctx.job.command)
+
+
+def _everything(result: proc.ProcResult) -> str:
+    """All the output that is kept, lower-cased: the warnings that matter
+    come early on stdout, the error at the end of stderr (tail() would show
+    only stderr)."""
+    return f"{result.err}\n{result.out}".lower()
+
+
+def _refused(ctx: FetchContext, result: proc.ProcResult) -> bool:
+    """YouTube's player API refuses this server's IP: only this message, only
+    for YouTube links. A 403 on the video data itself, "Sign in to confirm"
+    and other sites keep their usual handling, and a jar YouTube called "no
+    longer valid" is that problem, not the address."""
+    text = _everything(result)
+    return is_youtube(ctx.url) and _REFUSED in text and _REJECTED not in text
+
+
+def _cookie_error(ctx: FetchContext, result: proc.ProcResult) -> PermanentError | None:
+    """A rejected jar or a sign-in wall (see _COOKIE_REASONS). A rejected jar
+    is marked on the dashboard and in /cookies — only the jar this run got."""
+    text = _everything(result)
+    for needle, reason in _COOKIE_REASONS:
+        if needle in text:
+            if needle == _REJECTED:
+                ctx.cookies_rejected()
+            return PermanentError(reason, mask(result.tail(3000)), ctx.job.command)
+    return None

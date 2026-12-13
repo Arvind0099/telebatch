@@ -14,6 +14,7 @@ from telebatch.app import App
 from telebatch.bot import control, handlers, router, views
 from telebatch.bot.access import Access, Level
 from telebatch.bot.reporter import Reporter
+from telebatch.cookies import CookieJar
 from telebatch.core.batchfile import parse_batch
 from telebatch.core.live import Runtime
 from telebatch.core.models import Job, Lane, Outcome, Run, State
@@ -116,7 +117,7 @@ class BotTest(CoreTest):
             settings=Runtime(replace(self.c.env, owner_ids=(OWNER,), sudo_ids=(SUDO,)), self.c.live), live=self.c.live,
             store=self.c.store,
             scheduler=self.c.scheduler, sync=self.c.sync, client=client, pending=TTLCache(60), last_query=TTLCache(60), deliveries={},
-            sources=self.c.scheduler.sources)
+            sources=self.c.scheduler.sources, cookies=CookieJar(self.c.store))
         app.access = Access(app.settings, self.c.store)
         app.variables = self.c.scheduler.variables = Variables(self.c.store)
         await app.variables.load()
@@ -481,18 +482,49 @@ class BotTest(CoreTest):
         self.c.db.damaged = ""
 
     async def test_cookies_are_checked_and_stay_secret(self):
-        bad = Message(self.client, document=SimpleNamespace(file_name="c.txt", file_size=5), data=b"hello")
-        self.assertIn("not a Netscape", (await self.say("/cookies", OWNER, reply_to_message=bad)).text)
-        line = ".site.com\tTRUE\t/\tTRUE\t0\tSID\tsupersecret"
-        good = Message(self.client, document=SimpleNamespace(file_name="c.txt", file_size=5),
-                       data=f"# Netscape\r\n{line}\r\n#HttpOnly_{line}\n".encode())
+        def document(data: bytes, size: int = 0):
+            return Message(self.client, document=SimpleNamespace(file_name="c.txt", file_size=size or len(data)), data=data)
+        status = (await self.say("/cookies", OWNER)).text
+        self.assertIn("not set", status)
+        self.assertIn("robots.txt", status, "the export how-to")
+        self.assertIn("Invalid cookie file", (await self.say("/cookies", OWNER, reply_to_message=document(b"hello"))).text)
+        self.assertIn("too large", (await self.say("/cookies", OWNER, reply_to_message=document(b"x", 2 << 20))).text)
+        expiry = int(time.time()) + 30 * 86400
+        line = f".youtube.com\tTRUE\t/\tTRUE\t{expiry}\tSID\tsupersecret"
+        pasted = ".example.com  TRUE  /  FALSE  0  theme  dark-secret"  # spaces instead of tabs
+        good = document(f"\ufeff# Netscape\r\n{line}\r\n#HttpOnly_{line}\n{pasted}\n".encode())
         reply = await self.say("/cookies", OWNER, reply_to_message=good)
-        self.assertIn("2 cookie(s)", reply.text)
+        self.assertIn("Cookies saved", reply.text)
+        self.assertIn("<b>3</b> cookies (2 YouTube/Google, 2 login)", reply.text)
+        self.assertIn("valid until", reply.text)
         self.assertNotIn("supersecret", reply.text)
         self.assertIn(good, self.client.deleted)
         self.assertIsNone(await self.say("/cookies", SUDO))
-        path = await App.cookies_for(self.app, self.folder)
-        self.assertIn("supersecret", path.read_text())
+        grant = await App.cookies_for(self.app, self.folder)
+        saved = grant.path.read_text()
+        self.assertTrue(saved.startswith("# Netscape HTTP Cookie File\n"))
+        self.assertIn("supersecret", saved)
+        self.assertIn(".example.com\tTRUE\t/\tFALSE\t0\ttheme\tdark-secret", saved)
+        grant.rejected()
+        status = (await self.say("/cookies", OWNER)).text
+        self.assertIn("Rejected by YouTube", status)
+        self.assertNotIn("secret", status.replace("never shown", ""))
+        self.assertIn("Removed", (await self.say("/cookies clear", OWNER)).text)
+        self.assertIn("no cookies", (await self.say("/cookies remove", OWNER)).text)
+        self.assertIsNone(await App.cookies_for(self.app, self.folder))
+
+    async def test_hold_notice_and_card(self):
+        text = views.hold_notice("You<Tube>", "HTTP 403 & more", 30)
+        self.assertIn("You&lt;Tube&gt;", text)
+        self.assertIn("30 min", text)
+        self.assertIn("Nothing is marked failed", text)
+        run = Run(user_id=USER, batch_id="b", name="B")
+        for i, held in enumerate(("youtube", "youtube", "")):
+            job = Job(USER, "b", "B", i, "t", "u", f"f{i}", "720", Lane.HEAVY)
+            if held:
+                job.hints["held"] = held
+            run.jobs[job.id] = job
+        self.assertIn("🚧 2 YouTube link(s) wait", views.card(run))
 
     async def test_variables_are_deleted_and_never_echoed(self):
         secret = "tok-1234567890-abcdef"

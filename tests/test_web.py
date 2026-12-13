@@ -7,6 +7,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 from dataclasses import replace
 from unittest import mock
 
@@ -568,6 +569,46 @@ class WebTest(CoreTest):
         system = await self.call("GET", "/api/system")
         self.assertNotIn("helpers", system["shown"])
         self.assertNotIn("helpers", system["changed"])
+
+    async def test_cookie_jar(self):
+        await self.login()
+        state = await self.call("GET", "/api/cookies")
+        self.assertEqual((state["set"], state["valid"], state["rejected_at"]), (False, False, None))
+        self.assertEqual(set(state["tools"]), {"yt_dlp", "ejs", "deno"})
+        await self.call("DELETE", "/api/cookies", status=404)
+        for body, status in (({}, 400), ({"text": 5}, 400), ({"text": "  "}, 400), ({"text": "hello"}, 400),
+                             ({"text": "x" * (1024 * 1024 + 1)}, 413)):
+            self.assertFalse((await self.call("PUT", "/api/cookies", body, status=status))["ok"])
+        async with self.http.put(self.base + "/api/cookies", data=b"x" * (3 * 1024 * 1024 + 1),
+                                 headers={"X-Requested-With": "telebatch", "Content-Type": "application/json"}) as r:
+            self.assertEqual(r.status, 413, "refused before it is read")
+        expiry = int(time.time()) + 10 * 86400 + 3600
+        jar = (f"\ufeff.youtube.com TRUE / TRUE {expiry} SID topsecret-value\r\n"
+               ".example.org\tTRUE\t/\tFALSE\t0\ttheme\tdark-secret\r\n")
+        state = await self.call("PUT", "/api/cookies", {"text": jar})
+        self.assertEqual({k: state[k] for k in ("set", "valid", "total", "youtube", "login", "expires_at", "days_left")},
+                         {"set": True, "valid": True, "total": 2, "youtube": 1, "login": 1, "expires_at": expiry,
+                          "days_left": 10})
+        system = await self.call("GET", "/api/system")
+        self.assertEqual((system["cookies"]["total"], set(system["tools"])), (2, {"yt_dlp", "ejs", "deno"}))
+        logs = await self.call("GET", "/api/logs?since=0")
+        for answer in (state, system, logs, await self.call("GET", "/api/cookies")):
+            self.assertNotIn("secret", json.dumps(answer), "never a value")
+        stored = await self.app.store.get("secret:cookies")
+        self.assertTrue(stored.startswith("# Netscape HTTP Cookie File\n"), "cleaned before it was saved")
+        self.assertIn(".youtube.com\tTRUE\t/\tTRUE", stored)
+        self.assertFalse((await self.call("DELETE", "/api/cookies"))["set"])
+        self.assertIsNone(await self.app.store.get("secret:cookies"))
+
+    async def test_holds_are_shown(self):
+        await self.login()
+        scheduler = self.app.scheduler
+        self.assertEqual((await self.call("GET", "/api/status"))["holds"], [])
+        scheduler.holds.refused("youtube", 1, 600)
+        status = await self.call("GET", "/api/status")
+        self.assertEqual([(h["key"], h["site"], h["held"], h["streak"]) for h in status["holds"]], [("youtube", "youtube", 0, 1)])
+        self.assertTrue(590 < status["holds"][0]["left"] <= 600)
+        self.assertGreater(status["holds"][0]["until"], time.time())
 
     async def test_odd_input(self):
         await self.login()

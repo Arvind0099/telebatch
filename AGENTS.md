@@ -11,6 +11,10 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
 - Nothing connects to the database before `Database.open()` (work waits, then raises
   `NotReady`); `install_file()` and `repair()` run only before it. Queue rows carry
   `owner` (`Store.boot_id`): a resume takes only rows of earlier processes.
+- A `Deferred` (a site refusing the server, docs/YOUTUBE.md) ends nothing: never count,
+  record, retry or fail it; held jobs come back only through `_unhold` (its own timer).
+- Cookie values are never logged, returned or echoed: `cookies.describe()` gives counts
+  and dates only.
 - Merging data is additive; deletions are rows marked `deleted`.
 - No aggregates over `files` / `batch_items` in a request; use `batch_stats`.
 - Settings only through `config.py`; no default credentials; secrets never in logs,

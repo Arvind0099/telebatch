@@ -125,6 +125,12 @@ input[type=checkbox]{width:17px;height:17px;accent-color:var(--a1);flex:none;cur
 .idx{width:38px;flex:none;text-align:right;color:var(--muted);font-family:var(--mono);font-size:12.5px}.more{padding:10px 4px 0 54px}
 .list{padding:4px 20px}.lrow{padding:11px 0;text-decoration:none}.lrow:first-child{border-top:0}.lrow time{width:112px;flex:none;color:var(--muted);font-family:var(--mono);font-size:12px}
 
+/* cookies card, hold banner */
+.jar{transition:border-color .2s,box-shadow .2s}.jar.drop{border-color:var(--a2);box-shadow:var(--shadow),0 0 0 3px color-mix(in srgb,var(--a2) 35%,transparent)}
+.jar [data-line]{min-width:min(100%,280px)}.jar .tools{margin-top:12px;overflow-wrap:anywhere}.warnline,.gl.warn{color:var(--warn)}
+.howto{margin-top:14px;font-size:13.5px}.howto summary{cursor:pointer;font-weight:600;width:fit-content}.howto ol{margin:8px 0 6px;padding-left:22px;display:grid;gap:4px}
+.banner{display:flex;align-items:center;gap:14px;margin-top:var(--gap);padding:14px 18px;border-color:color-mix(in srgb,var(--warn) 45%,var(--line2))}
+
 /* library */
 .pager{display:flex;align-items:center;gap:10px;padding:14px 18px}
 .cards{display:grid;gap:var(--gap);grid-template-columns:repeat(auto-fill,minmax(270px,1fr));margin-top:var(--gap)}.cards.busy{opacity:.45;pointer-events:none}

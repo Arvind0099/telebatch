@@ -11,6 +11,7 @@ from html import escape
 from io import BytesIO
 from pathlib import Path
 
+from telebatch import cookies as cookie_jar
 from telebatch.bot import views
 from telebatch.bot.access import Level
 from telebatch.bot.router import button, command, help_text, keyboard, no_access, send_long, text_file
@@ -706,31 +707,36 @@ def _who(message, args: str) -> tuple[int, str]:
 
 
 # ── owner ───────────────────────────────────────────────────────────
-@command("cookies", "Sign-in cookies for yt-dlp (reply to cookies.txt)", Level.OWNER, "[clear]")
+@command("cookies", "Sign-in cookies for yt-dlp: status, or send cookies.txt", Level.OWNER, "[clear]")
 async def cookies(app, message, args) -> None:
-    if args == "clear":
-        await app.store.unset("secret:cookies")
-        await message.reply_text("🍪 Removed.")
+    jar = app.cookies
+    if args.lower() in ("clear", "del", "delete", "remove"):
+        removed = await jar.clear()
+        await message.reply_text("🍪 Removed. yt-dlp downloads now go without cookies." if removed
+                                 else "🍪 There were no cookies to remove.")
         return
     source = message if message.document else message.reply_to_message
     if not source or not source.document:
-        state = "set" if await app.store.get("secret:cookies") else "not set"
-        await message.reply_text(f"🍪 Cookies are <b>{state}</b>.\n\nReply to a Netscape <code>cookies.txt</code> with "
-                                 "/cookies to set them, <code>/cookies clear</code> removes them.")
+        await message.reply_text(f"{await jar.status_text()}\n\n{cookie_jar.howto_html()}")
         return
-    if (source.document.file_size or 0) > 1024 * 1024:
-        raise StoreError("That file is too big to be a cookie file.")
+    if (source.document.file_size or 0) > cookie_jar.MAX_BYTES:
+        await message.reply_text("❌ File too large for a cookie jar (max 1 MB).")
+        return
     data = await source.download(in_memory=True)
-    text = bytes(data.getbuffer()).decode("utf-8", "replace").replace("\r\n", "\n")
-    rows = [line for line in text.splitlines() if line.strip() and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
-    if not rows or any(len(line.split("\t")) != 7 for line in rows):
-        raise StoreError("That is not a Netscape cookies.txt file.")
-    await app.store.set("secret:cookies", "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
-    await message.reply_text(f"🍪 {len(rows)} cookie(s) saved. They are never shown, logged or put into a backup.")
+    text = bytes(data.getbuffer()).decode("utf-8", "replace")
+    try:
+        await jar.save(text)
+    except cookie_jar.CookieError as e:
+        # The reason never quotes the file: nothing of it is echoed.
+        await message.reply_text(f"❌ Invalid cookie file.\n\n{escape(str(e))}" if e.status == 400
+                                 else f"❌ {escape(str(e))}")
+        return
     try:
         await source.delete()  # the file holds a live session
     except Exception:
         await message.reply_text("Please delete the cookie file from this chat yourself.")
+    await message.reply_text("✅ Cookies saved. They are never shown, logged or put into a backup.\n\n"
+                             + await jar.status_text())
 
 
 @command("backup", "Save the library to the backup channel now", Level.OWNER, "[force]")

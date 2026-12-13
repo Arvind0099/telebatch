@@ -8,6 +8,7 @@ telebatch/
   config.py        every setting, validated once; TUNABLES = the live ones
   app.py           wires everything, start and clean stop
   log.py           logging on its own thread, masked, with a memory ring for the dashboard
+  cookies.py       the owner's cookie jar for yt-dlp: cleaned, summarised, never shown
   core/
     models.py      Job, Run (a submitted batch), Progress, Outcome
     live.py        live settings: Setting, LiveSettings (registry + store), Runtime (what code reads)
@@ -16,6 +17,7 @@ telebatch/
     variables.py   {{NAME}} in links, headers for listed domains, values never shown
     errors.py      permanent or transient? what does the user read?
     apibatches.py  batches sent by programs (/api/v1): caps, state, the finished callback
+    holds.py       sites that refuse the server: their links wait (YOUTUBE.md)
   sources/         link → file on disk (plugins)
   storage/         file → Telegram channel (or a folder in demo mode)
   db/
@@ -109,6 +111,10 @@ them before `sync.ready`.
 | An API batch's Run is found by its tag (`run_for_tag`), never by run id; `resume` groups by tag, `retry` clears it | run ids change on every resume; a retried file must not count twice |
 | `/api/v1` answers 503 until `App.resumed` is set (after the resume step and `ApiBatches.reconcile()`) | a program polling right after a restart sees its batch running again, never "paused" or wrongly "interrupted" |
 | An upload kept in the rescue journal is counted for its API batch when the journal is replayed (`store._count_api`, the same helper `_event` uses); until then the batch stays open | the counters stay exact: the upload is in Telegram, its record arrives at the next start |
+| A `Deferred` (a site refuses the *server*, not the link) is no outcome: the job goes back to the queue uncounted, unretried, with no failure row, and is marked *queued* in the database | YouTube blocking the server's IP once failed a whole batch within minutes; a crash during the wait must not count as the job's |
+| A refused site's links wait in `_held`, put there before any await; the wait ends by its own `call_later` timer (cancelled on stop) or a download of that site that works | the dispatcher has no polling timer, and must not hand the job out again at once |
+| "cookies are no longer valid" is matched before "Sign in to confirm" and the plain 403; it marks only the jar generation that run got | YouTube prints both when it rejects a jar that was sent; a run with an old jar must not mark a new one |
+| Every job gets its own copy of the cookie jar | yt-dlp writes the jar back when it ends; a shared file is corrupted |
 
 ## Stopping
 

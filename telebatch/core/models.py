@@ -110,6 +110,10 @@ class Job:
     command: str = ""
     progress: Progress = field(default_factory=Progress)
     run: Run | None = field(default=None, repr=False)
+    # Runtime only, never saved (not in payload()): what this process has
+    # learned about the job, e.g. "held" (the site that refuses the server)
+    # or a source's own note such as "yt_fallback".
+    hints: dict = field(default_factory=dict, repr=False)
 
     def payload(self) -> dict:
         """What is needed to queue this job again (after a restart, retry)."""

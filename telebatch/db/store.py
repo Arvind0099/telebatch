@@ -270,6 +270,12 @@ class Store:
         await self._write(lambda c: c.execute("UPDATE queue SET state = 'running', updated_at = ? WHERE id = ?",
                                               (time.time(), job.id)) and None)
 
+    async def queue_waiting(self, job: Job) -> None:
+        """Back to waiting (a site refuses the server for now): a hard kill
+        during the wait is not this job's crash."""
+        await self._write(lambda c: c.execute("UPDATE queue SET state = 'queued', updated_at = ? WHERE id = ?",
+                                              (time.time(), job.id)) and None)
+
     async def queue_release(self) -> None:
         """Clean shutdown: we stopped these, they did not crash. Only rows of
         this process: a row an earlier process left running (not resumed,

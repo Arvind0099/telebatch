@@ -88,3 +88,14 @@ class Registry:
                 else:
                     found[spec.name] = spec
         return list(found.values())
+
+    def hold_key(self, url: str) -> str:
+        """The best source's hold key for this link ("" = never held)."""
+        source = self.best(url)
+        if not source:
+            return ""
+        try:
+            return str(source.hold_key(url) or "")
+        except Exception:
+            LOG.exception("%s.hold_key failed", source.name)
+            return ""

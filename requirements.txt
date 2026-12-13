@@ -1,6 +1,8 @@
 aiohttp>=3.9,<4
 psutil>=5.9
-yt-dlp[default]
+# default: yt-dlp-ejs, the scripts that solve YouTube's JavaScript challenges (the
+# version yt-dlp pins); deno: the JavaScript runtime that runs them (from PyPI, ~40 MB)
+yt-dlp[default,deno]
 # Telegram client (a maintained, API-compatible Pyrogram fork) and its fast crypto
 pyrotgfork>=2.0
 PyTgCrypto

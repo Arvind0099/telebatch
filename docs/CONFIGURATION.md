@@ -125,6 +125,17 @@ like the other security switches.
 | `API_MAX_OPEN_FILES` | 20000 | **live** · files that may wait for one person before a new API batch is refused with 429; every waiting file takes memory. 0 = no limit (0–1000000) |
 | `API_CORS_ORIGINS` | – | env-only · exact web origins (`https://tools.example.com`, separated by spaces or commas) whose pages may call the API. Off by default; `*` is refused. A key in a public page leaks to its visitors |
 
+## YouTube
+
+See [YOUTUBE.md](YOUTUBE.md); the cookies are uploaded with `/cookies` or on the dashboard.
+The first two are **live** (group *YouTube*); `DENO_DIR` belongs to the container.
+
+| Name | Default | Meaning |
+|---|---|---|
+| `BLOCK_WAIT_MINUTES` | 30 | **live** · when YouTube refuses the server's IP, its links wait this long (0–240) and the rest goes on. 0: they fail at once. A wait that has begun keeps its end; the next one uses the new value |
+| `YOUTUBE_FALLBACK_CLIENTS` | `tv_samsung,web_embedded` | **live** · yt-dlp player clients for the one immediate second try after such a refusal (names of letters, digits, `_` and `-`, separated by commas). `off`: no second try. Applies to the next download |
+| `DENO_DIR` | `/tmp/deno` | container only: deno's cache, must be writable |
+
 ## Other
 
 | Name | Default | Meaning |

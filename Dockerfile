@@ -18,6 +18,9 @@ RUN chmod 755 /entrypoint.sh && mkdir /data && chown app /data && chmod 1777 /da
 # MALLOC_ARENA_MAX: glibc otherwise keeps a memory arena per thread, which
 # makes a small container look much fuller than it is.
 ENV PATH=/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2 DATA_DIR=/data PORT=8080
+# deno, the JavaScript runtime yt-dlp needs for YouTube, wants a writable cache,
+# also when the platform runs the image as a random user.
+ENV DENO_DIR=/tmp/deno
 
 USER app
 VOLUME /data

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from html import escape
 
 from telebatch.core.batchfile import ParsedBatch, batch_line, header_line
@@ -105,6 +106,7 @@ def card(run: Run) -> str:
             f"{bar(run.percent, 16)} <b>{run.percent:.0f}%</b>  ({run.settled}/{run.total})", ""]
     tail = ["", f"✅ {c[Outcome.UPLOADED]} uploaded   🗄 {c[Outcome.EXISTING]} known   ❌ {c[Outcome.FAILED]} failed",
             f"⏳ {waiting} waiting" + (f"   ⏸ {ready} ready" if ready else "")]
+    tail += held_lines(run)
     if eta := run.eta():
         tail.append(f"🕐 about {human_time(eta)} left")
     body: list[str] = []
@@ -161,3 +163,21 @@ def failure_text(rows: list[dict]) -> str:
                 out.append(batch_line(row["title"], row["url"]))
         out.append("")
     return "\n".join(out).rstrip("\n") + "\n"
+
+
+def held_lines(run: Run) -> list[str]:
+    """Links that wait because their site refuses this server."""
+    held = Counter(job.hints["held"] for job in run.jobs.values() if job.hints.get("held"))
+    return [f"🚧 {n} {escape(site_name(key))} link(s) wait: it refuses this server" for key, n in held.items()]
+
+
+def site_name(key: str) -> str:
+    return {"youtube": "YouTube"}.get(key, key)
+
+
+def hold_notice(site: str, reason: str, minutes: int) -> str:
+    """Sent once per user and streak of waits."""
+    site, reason = escape(site), escape(reason)
+    return (f"⏸ <b>{site} is refusing this server</b> — {reason}. {site} links wait in the queue and try again "
+            f"in {minutes} min; the other links go on. Nothing is marked failed. A restart usually gets the "
+            f"server another IP address (wait: BLOCK_WAIT_MINUTES).")

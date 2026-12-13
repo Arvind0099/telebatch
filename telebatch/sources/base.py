@@ -6,7 +6,7 @@ import re
 import shlex
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -69,6 +69,9 @@ class FetchContext:
     cookies_file: Path | None = None
     filled_url: str = ""          # job.url with its {{NAME}}s filled in (the scheduler does that)
     variables: Any = None         # the bot's Variables (core/variables.py), or None
+    # Call when the site says the cookies were refused ("no longer valid"):
+    # the dashboard and /cookies then say so. Only for the jar this job got.
+    cookies_rejected: Callable[[], None] = field(default=lambda: None, repr=False)
 
     @property
     def url(self) -> str:
@@ -139,6 +142,11 @@ class Source(ABC):
         """Two links with the same identity are the same file. Override when
         the site has a stable id (a video id, for example)."""
         return canonical_url(url)
+
+    def hold_key(self, url: str) -> str:
+        """Links with the same key wait together while their site refuses
+        this server (fetch raised Deferred with that key). "" = never held."""
+        return ""
 
     def file_id(self, url: str) -> str:
         return hashlib.sha256(self.identity(url).encode()).hexdigest()[:40]

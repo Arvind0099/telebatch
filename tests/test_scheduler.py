@@ -6,8 +6,34 @@ from types import SimpleNamespace
 
 from telebatch.app import App
 from telebatch.core.batchfile import parse_batch
+from telebatch.core.errors import Deferred
 from telebatch.core.models import Item, Job, Lane, Outcome, State
 from tests.helpers import CoreTest, FakeSource, FakeStorage, links
+
+
+class RefusingSource(FakeSource):
+    """Links named "yt…" belong to a site that refuses the server `refusals`
+    times (in all), then works. "ytslow" takes its time and never refuses."""
+
+    def __init__(self, refusals: int = 1, **kw):
+        super().__init__(**kw)
+        self.refusals = refusals
+
+    def hold_key(self, url: str) -> str:
+        return "youtube" if "/yt" in url else ""
+
+    async def fetch(self, ctx):
+        if "/yt" in ctx.url and "slow" not in ctx.url and self.refusals > 0:
+            self.refusals -= 1  # decided at once: two at the same time don't both take the last one
+            self.calls[ctx.url] += 1
+            self.started.append(ctx.url)
+            (ctx.work_dir / "partial").write_bytes(b"x")
+            await asyncio.sleep(0.01)
+            raise Deferred("youtube", "HTTP 403: it blocks the server's IP", "ERROR: HTTP Error 403", "yt-dlp …",
+                           site="YouTube")
+        if "slow" in ctx.url:
+            await asyncio.sleep(0.4)
+        return await super().fetch(ctx)
 
 
 class SchedulerTest(CoreTest):
@@ -366,7 +392,7 @@ class SchedulerTest(CoreTest):
         await core.__aenter__()
         first = [(n, [Item(i, f"{n}{i}", f"http://x/{n}{i}") for i in range(1, 4)]) for n in names]
         await core.scheduler.submit_many(1, first)
-        await asyncio.sleep(0.01)  # a later file is saved later
+        await asyncio.sleep(0.05)  # a later file is saved later, also on a clock with 16 ms steps (Windows)
         await core.scheduler.submit_many(1, [("Later", links("l1", "l2"))])
         await core.scheduler.submit_many(2, [("Other user", links("o1"))])
         await self.wait_for(lambda: core.source.started)
@@ -458,3 +484,174 @@ class SchedulerTest(CoreTest):
             self.assertEqual(crashes, {1: 1, 2: 0}, "the file that was running when the first process died")
             await core.idle()
             self.assertEqual(run.counts[Outcome.UPLOADED], 2)
+
+    # ── a site that refuses the server ──────────────────────────────
+    def refusing(self, core, wait: float):
+        told = []
+
+        async def tell(user_id, why, minutes):
+            told.append((user_id, why.site, minutes))
+        core.scheduler.on_hold.append(tell)
+        core.scheduler._hold_wait = lambda: wait
+        return told
+
+    def held(self, core) -> list[str]:
+        return sorted(j.url.rsplit("/", 1)[1] for jobs in core.scheduler._held.values() for j in jobs if j.outcome is None)
+
+    def settled(self, core) -> bool:
+        """No task runs and nothing is being written down."""
+        return not core.scheduler._tasks and not core.scheduler._background
+
+    async def test_refused_links_wait_and_the_rest_goes_on(self):
+        # One video slot: yt1 is refused before anything else starts.
+        async with self.core(source=RefusingSource(refusals=1), heavy_slots=1) as core:
+            told = self.refusing(core, 1.0)
+            run = await core.scheduler.submit(1, "Mixed", links("yt1", "a", "yt2", "b"))
+            await self.wait_for(lambda: core.scheduler.holds.active())
+            other = await core.scheduler.submit(2, "Other", links("yt3"))
+            await self.wait_for(lambda: run.counts[Outcome.UPLOADED] == 2 and len(self.held(core)) == 3 and self.settled(core))
+            self.assertEqual(self.held(core), ["yt1", "yt2", "yt3"])
+            self.assertEqual((sum(run.counts.values()), sum(other.counts.values())), (2, 0), "the held ones are not counted")
+            self.assertEqual((run.open, other.open), (2, 1))
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM failures"), 0)
+            self.assertEqual(await self.outcomes(core), {"uploaded": 2})
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM queue WHERE state = 'queued'"), 3)
+            view = core.scheduler.holds_view()
+            self.assertEqual([(v["key"], v["site"], v["held"], v["streak"]) for v in view], [("youtube", "YouTube", 3, 1)])
+            self.assertTrue(0 < view[0]["left"] <= 1)
+            self.assertEqual(core.scheduler.slots()["heavy"], {"busy": 0, "limit": 1, "waiting": 3})
+            job = next(j for j in run.jobs.values() if j.url.endswith("yt1"))
+            self.assertEqual((job.state, job.progress.phase), (State.QUEUED, "Waiting — YouTube refuses the server"))
+            self.assertEqual(sorted(told), [(1, "YouTube", 1), (2, "YouTube", 1)], "each user once, also one who only waits")
+            self.assertEqual((core.source.calls["http://x/yt2"], core.source.calls["http://x/yt3"]), (0, 0), "never started")
+            await core.idle()  # the wait's own timer brings them back
+            self.assertEqual((run.counts[Outcome.UPLOADED], other.counts[Outcome.UPLOADED]), (4, 1))
+            self.assertEqual(sum(run.counts.values()) + sum(other.counts.values()), 5, "each file counted once")
+            self.assertEqual(core.source.calls["http://x/yt1"], 2)
+            self.assertEqual((core.scheduler.holds.streak("youtube"), core.scheduler._hold_timers), (0, {}), "it worked: over")
+            self.assertEqual((core.scheduler.holds_view(), self.held(core), len(told)), ([], [], 2))
+            self.assertNotIn("refuses", job.progress.phase)
+            await self.assert_nothing_left(core)
+
+    async def test_refused_again_tells_nobody_twice(self):
+        async with self.core(source=RefusingSource(refusals=2)) as core:
+            told = self.refusing(core, 0.3)
+            run = await core.scheduler.submit(1, "A", links("yt1"))
+            await self.wait_for(lambda: core.scheduler.holds.streak("youtube") == 2)
+            self.assertTrue(core.scheduler.holds.waiting("youtube"), "a second wait, in the same streak")
+            await core.idle()
+            self.assertEqual((len(told), run.counts[Outcome.UPLOADED], core.source.calls["http://x/yt1"]), (1, 1, 3))
+            self.assertEqual(dict(run.counts), {Outcome.UPLOADED: 1})
+            await self.assert_nothing_left(core)
+
+    async def test_a_download_that_works_ends_the_wait(self):
+        async with self.core(source=RefusingSource(refusals=1)) as core:
+            told = self.refusing(core, 600)
+            started = time.perf_counter()
+            run = await core.scheduler.submit(1, "A", links("ytslow", "yt1", "yt2"))
+            await self.wait_for(lambda: self.held(core) == ["yt1", "yt2"])
+            self.assertEqual(len(core.scheduler._hold_timers), 1)
+            await core.idle()
+            self.assertLess(time.perf_counter() - started, 5, "not the 10 minutes")
+            self.assertEqual(dict(run.counts), {Outcome.UPLOADED: 3})
+            self.assertEqual((core.scheduler._hold_timers, core.scheduler.holds.active(), len(told)), ({}, [], 1))
+
+    async def test_a_parked_duplicate_is_held_too(self):
+        async with self.core(source=RefusingSource(refusals=1)) as core:
+            self.refusing(core, 600)
+            first = await core.scheduler.submit(1, "A", links("yt1"))
+            await self.wait_for(lambda: core.source.calls["http://x/yt1"] == 1)
+            second = await core.scheduler.submit(2, "B", links("yt1"))  # the same file: parked on the first
+            await self.wait_for(lambda: self.held(core) == ["yt1", "yt1"] and self.settled(core))
+            self.assertEqual((core.scheduler._active_files, core.scheduler._parked), ({}, {}))
+            self.assertTrue(core.scheduler.holds.worked("youtube"))
+            core.scheduler._unhold("youtube")
+            await core.idle()
+            outcomes = sorted(o.value for r in (first, second) for o, n in r.counts.items() for _ in range(n))
+            self.assertEqual(outcomes, ["existing", "uploaded"], "one of them fetches it, the other finds it")
+            self.assertEqual(core.source.calls["http://x/yt1"], 2, "fetched once more, not twice")
+            await self.assert_nothing_left(core)
+
+    async def test_the_wait_ends_only_after_the_refused_task(self):
+        """A wait that ends while the refused job is still being put aside
+        (its folder removed, its row marked) must not start it twice."""
+        async with self.core(source=RefusingSource(refusals=1)) as core:
+            self.refusing(core, 600)
+            gate, original = asyncio.Event(), core.store.queue_waiting
+
+            async def slow(job):
+                await gate.wait()
+                await original(job)
+            core.store.queue_waiting = slow
+            run = await core.scheduler.submit(1, "A", links("yt1"))
+            await self.wait_for(lambda: self.held(core) == ["yt1"])
+            job = next(iter(run.jobs.values()))
+            self.assertIn(job.id, core.scheduler._tasks, "its task is still at work")
+            self.assertTrue(core.scheduler.holds.worked("youtube"))
+            core.scheduler._unhold("youtube")
+            await asyncio.sleep(0.05)
+            self.assertEqual((self.held(core), core.source.calls["http://x/yt1"]), (["yt1"], 1), "not handed out yet")
+            gate.set()
+            await core.idle()
+            self.assertEqual((dict(run.counts), core.source.calls["http://x/yt1"]), ({Outcome.UPLOADED: 1}, 2))
+            await self.assert_nothing_left(core)
+
+    async def test_cancel_and_kill_while_held(self):
+        async with self.core(source=RefusingSource(refusals=99)) as core:
+            told = self.refusing(core, 600)
+            run = await core.scheduler.submit(1, "A", links("yt1", "a", "yt2", "yt3"))
+            await self.wait_for(lambda: len(self.held(core)) == 3 and run.counts[Outcome.UPLOADED] == 1 and self.settled(core))
+            job = next(j for j in run.jobs.values() if j.url.endswith("yt1"))
+            self.assertTrue(await core.scheduler.cancel_job(job.id))
+            self.assertEqual(run.counts[Outcome.CANCELLED], 1)
+            core.scheduler._unhold("youtube")  # the wait is not over: nothing moves
+            self.assertEqual(self.held(core), ["yt2", "yt3"])
+            self.assertEqual(core.scheduler.slots()["heavy"]["waiting"], 2)
+            self.assertEqual(list(core.settings.work_dir.iterdir()), [], "the folders of held jobs are gone")
+            self.assertEqual((len(told), await self.outcomes(core)), (1, {"uploaded": 1, "cancelled": 1}))
+            await core.kill()  # a hard kill during the wait
+        async with self.core() as again:
+            runs = await again.scheduler.resume()
+            self.assertEqual(sum(r.total for r in runs), 2)
+            self.assertEqual([r["crashes"] for r in await again.db.rows("SELECT crashes FROM queue")], [0, 0],
+                             "waiting is no crash")
+            await again.idle()
+            self.assertEqual(sum(r.counts[Outcome.UPLOADED] for r in runs), 2)
+
+    async def test_held_jobs_stay_queued_after_a_clean_stop(self):
+        async with self.core(source=RefusingSource(refusals=99)) as core:
+            self.refusing(core, 600)
+            await core.scheduler.submit(1, "A", links("yt1", "yt2"))
+            await self.wait_for(lambda: len(self.held(core)) == 2 and self.settled(core))
+            await core.scheduler.stop()
+            self.assertEqual(core.scheduler._hold_timers, {})
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM queue WHERE state = 'queued'"), 2)
+            self.assertEqual(await self.outcomes(core), {}, "stopping records nothing")
+        async with self.core() as again:  # a restart starts without the wait
+            runs = await again.scheduler.resume()
+            await again.idle()
+            self.assertEqual([dict(r.counts) for r in runs], [{Outcome.UPLOADED: 2}])
+
+    async def test_no_waiting_means_a_clear_failure(self):
+        async with self.core(source=RefusingSource(refusals=1)) as core:
+            told = self.refusing(core, 0)
+            run = await core.scheduler.submit(1, "A", links("yt1", "yt2"))
+            await core.idle()
+            self.assertEqual(dict(run.counts), {Outcome.FAILED: 1, Outcome.UPLOADED: 1})
+            failures, _ = await core.store.failures_page()
+            self.assertIn("YouTube: HTTP 403", failures[0]["reason"])
+            self.assertEqual(core.source.calls["http://x/yt1"], 1, "a refusal is not retried")
+            self.assertEqual((told, core.scheduler.holds.active()), ([], []))
+            await self.assert_nothing_left(core)
+
+    async def test_the_wait_is_a_live_setting(self):
+        async with self.core(source=RefusingSource(refusals=1)) as core:
+            self.assertEqual(core.scheduler._hold_wait(), 30 * 60)
+            await core.live.set("block_wait_minutes", 2)
+            self.assertEqual(core.scheduler._hold_wait(), 120, "read when used")
+            await core.live.set("block_wait_minutes", 0)
+            run = await core.scheduler.submit(1, "A", links("yt1"))
+            await core.idle()
+            self.assertEqual(dict(run.counts), {Outcome.FAILED: 1}, "0: a clear failure, no wait")
+            self.assertEqual(core.scheduler.holds.active(), [])
+            await self.assert_nothing_left(core)

@@ -159,6 +159,10 @@ class Settings:
     auto_resume: bool = True
     allow_private_urls: bool = False
 
+    # YouTube
+    block_wait_minutes: int = 30     # links of a site that refuses the server wait this long; 0 = fail them
+    youtube_fallback_clients: str = "tv_samsung,web_embedded"  # one more try with these; "" = none ("off")
+
     # Dashboard
     host: str = "0.0.0.0"
     port: int = 8080
@@ -241,6 +245,8 @@ class Settings:
             max_batch_file_mb=r.live("max_batch_file_mb"),
             auto_resume=r.live("auto_resume"),
             allow_private_urls=r.flag("ALLOW_PRIVATE_URLS", demo),
+            block_wait_minutes=r.live("block_wait_minutes"),
+            youtube_fallback_clients=r.live("youtube_fallback_clients"),
             host=r.text("HOST", "127.0.0.1" if demo else d.host),
             port=r.number("PORT", d.port, 0, 65535),
             admin_user=r.text("ADMIN_USER", d.admin_user),
@@ -262,6 +268,20 @@ class Settings:
         if r.problems:
             raise ConfigError(r.problems)
         return settings
+
+
+def fallback_clients(raw: str) -> str:
+    """YOUTUBE_FALLBACK_CLIENTS: yt-dlp player client names, comma-separated,
+    de-duplicated; "" for "off" (or "none", or nothing). Names change with
+    YouTube, so they are a setting and only their shape is checked: nothing
+    else can reach yt-dlp's command line through it."""
+    text = raw.strip()
+    if text.lower() in ("", "off", "none", "no", "false", "0"):
+        return ""
+    names = [part.strip() for part in text.split(",") if part.strip()]
+    if not names or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,40}", n) for n in names):
+        raise ValueError("client names like tv_samsung,web_embedded are needed (or off).")
+    return ",".join(dict.fromkeys(names))
 
 
 # ── live settings ───────────────────────────────────────────────────
@@ -322,6 +342,15 @@ TUNABLES: tuple[Setting, ...] = (
     Setting("timezone", "Time zone", "Maintenance", "text", None, hi=64, short="Time zone", env="TIMEZONE",
             check=lambda name: clock.resolve(name)[0],
             help="For times in logs, messages and the dashboard: a name like Asia/Kolkata or Europe/Berlin."),
+    # YouTube (docs/YOUTUBE.md)
+    Setting("block_wait_minutes", "Wait when YouTube refuses the server", "YouTube", "int", None, lo=0, hi=240,
+            step=10, unit="min", zero="fail at once", short="Refused: wait", env="BLOCK_WAIT_MINUTES",
+            help="YouTube links wait this long when YouTube blocks the server's IP; the rest goes on. 0 fails "
+                 "them at once. A wait that has begun keeps its end."),
+    Setting("youtube_fallback_clients", "Second try with player clients", "YouTube", "text", None, hi=200,
+            short="Fallback clients", env="YOUTUBE_FALLBACK_CLIENTS", check=fallback_clients,
+            help="yt-dlp player clients for one more try at once after such a refusal, comma-separated "
+                 "(tv_samsung,web_embedded). off: no second try. Applies to the next download."),
     # API (batches from programs, /api/v1). API_ENABLED and API_CORS_ORIGINS stay env-only.
     Setting("api_rate_per_minute", "API requests per minute", "API", "int", None, lo=1, hi=6000, step=10,
             short="API rate", env="API_RATE_PER_MINUTE",

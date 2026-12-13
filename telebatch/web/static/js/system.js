@@ -1,6 +1,7 @@
 import {$, $$, api, ask, esc, icon, latest, setNumber, size, span, stat, toast, when} from './core.js';
 import {mountApiTile} from './apikeys.js';
 import {mountVars} from './vars.js';
+import {cookieState, mountCookies} from './cookies.js';
 
 const NAMES = {heavy_slots: 'Video slots', light_slots: 'Document slots', upload_slots: 'Upload slots', ready_limit: 'Waiting uploads, at most', attempts: 'Attempts per file', split_mb: 'Split above', backup_hours: 'Backup every', auto_resume: 'Resume after a restart'};
 
@@ -11,6 +12,7 @@ export function mount(page) {
     <div class="tile col between rise"><div><div class="top"><span class="label">Backup</span><span class="gl">${icon('db')}</span></div><div class="big mid" id="bk">–</div><div class="sub" id="bkSub">&nbsp;</div><div class="sub" id="libFile"></div></div><div class="row"><button class="btn sm pri" id="backup">Back up now</button><a class="btn sm" id="bkLink" target="_blank" rel="noopener" hidden>Open</a></div></div>
     ${stat('Files', 'nI', 'video')}${stat('Database', 'nDb', 'db')}${stat('Cache hits', 'nC', 'memory')}${stat('Cookies', 'nK', 'lock')}
   </section>
+  <section class="tile spaced" id="jar" aria-label="Cookies"></section>
   <div class="two"><section class="tile"><div class="top"><span class="label">Who has access</span><span class="gl">${icon('users')}</span></div><div id="users"></div><div class="row spaced"><button class="btn sm" id="addUser">${icon('plus')} Add user</button></div></section>
   <section class="tile"><div class="top"><span class="label">Settings · live</span><a class="btn sm" href="/settings">Change</a></div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>
   ${thumbTile()}
@@ -18,6 +20,7 @@ export function mount(page) {
   <section class="tile spaced" id="api" aria-label="API access"></section>`;
   const el = id => $('#' + id, page);
   let pending = false;  // a restore did not work: a backup needs a "yes"
+  const jar = mountCookies(el('jar'), c => { el('nK').textContent = cookieState(c)[2]; });
   const load = latest(async signal => {
     const d = await api('/api/system', {signal}), s = d.sync;
     el('sync').textContent = !s.enabled ? 'Off' : s.error ? 'Offline' : s.pending ? `${s.pending.toLocaleString()} to send` : 'In step';
@@ -34,7 +37,8 @@ export function mount(page) {
     el('libFile').innerHTML = `<span class="dot ${kind}"></span>${esc(line + kept)}`;
     pending = !!db.restore_pending;
     setNumber(el('nI'), d.totals.items);
-    el('nDb').textContent = size(d.system.db_size); el('nC').textContent = d.cache.hit_rate + '%'; el('nK').textContent = d.cookies ? 'Set' : 'None';
+    el('nDb').textContent = size(d.system.db_size); el('nC').textContent = d.cache.hit_rate + '%';
+    el('nK').textContent = cookieState(d.cookies)[2]; jar.render(d.cookies);
     el('users').innerHTML = d.users.map(u => `<div class="lrow"><span class="grow"><b>${esc(u.note || 'User')}</b> <span class="sub mono">${esc(u.id)}</span></span><button class="btn ico bad" data-deny="${esc(u.id)}" aria-label="Remove">${icon('x')}</button></div>`).join('') || '<div class="sub spaced">Only the owners and sudo users from the configuration.</div>';
     const changed = new Set(d.changed || []), shown = d.shown || {};
     el('settings').innerHTML = Object.entries(NAMES).map(([k, n]) => `<div class="lrow"><span class="grow">${n}${changed.has(k) ? ' <span class="chip a1">changed</span>' : ''}</span><b class="mono">${esc(shown[k] ?? d.settings[k])}</b></div>`).join('')
@@ -66,7 +70,7 @@ export function mount(page) {
   const apiTile = mountApiTile(el('api'));
   const stopThumbs = thumbs($('#thumbs', page));
   const timer = setInterval(() => { if (!document.hidden) { load(); apiTile.load(); } }, 15000);
-  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); stopThumbs(); };
+  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); stopThumbs(); jar.destroy(); };
 }
 
 /* ── default thumbnails: one for videos, one for documents ── */

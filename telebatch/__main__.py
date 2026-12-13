@@ -37,6 +37,11 @@ async def check(settings: Settings) -> bool:
         line(True, f"yt-dlp {yt_dlp.version.__version__}")
     except ImportError:
         line(False, "yt-dlp", "pip install yt-dlp")
+    # YouTube's JavaScript challenges: without both, few or no formats.
+    from telebatch.cookies import tools
+    found, hint = tools(), 'optional, YouTube needs it: pip install "yt-dlp[default,deno]"'
+    line(bool(found["ejs"]), f"challenge solver yt-dlp-ejs {found['ejs']}".rstrip(), hint)
+    line(found["deno"], "JS runtime deno", hint)
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         probe = settings.data_dir / ".probe"

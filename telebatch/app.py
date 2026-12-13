@@ -14,7 +14,7 @@ from collections.abc import Callable
 from html import escape
 from pathlib import Path
 
-from telebatch import __version__
+from telebatch import __version__, cookies
 from telebatch.bot.access import Access
 from telebatch.config import SLOT_KEYS, Settings, live_specs
 from telebatch.core.apibatches import ApiBatches
@@ -61,6 +61,7 @@ class App:
             remote = MongoRemote(settings.mongo_uri, settings.mongo_db)
         self.sync = SyncEngine(self.db, remote)
         self.store = Store(self.db, self.sync)
+        self.cookies = cookies.CookieJar(self.store)
         self.access = Access(settings, self.store)
         # Changed settings are kv rows: MongoDB and the backups carry them.
         self.live.attach_store(lambda: self.store.items(KV_PREFIX, strip=True),
@@ -107,6 +108,8 @@ class App:
         for tool in ("ffmpeg", "ffprobe"):
             if not shutil.which(tool):
                 LOG.warning("%s is not installed: merging, thumbnails and splitting will not work", tool)
+        found = await asyncio.to_thread(cookies.tools)  # looks at the disk once; cached after
+        LOG.log(logging.WARNING if cookies.tools_missing(found) else logging.INFO, "%s", cookies.tools_line(found))
         # The web server first: hosting platforms want an open port quickly.
         from telebatch.web.server import WebServer
         self.web = WebServer(self)
@@ -140,6 +143,7 @@ class App:
         self._http = make_session(self.settings.allow_private_urls)
         self.scheduler = Scheduler(self.settings, self.store, self.sources, self.storage, self._http, self.cookies_for,
                                    variables=self.variables)
+        self.scheduler.on_hold.append(self.tell_hold)
         await self.scheduler.start()
         self.apibatches = ApiBatches(self)
         self.scheduler.on_finished.append(self.apibatches.finished)
@@ -395,15 +399,20 @@ class App:
     def thumb_path(self, user_id: int) -> Path:
         return self.settings.data_dir / "thumbs" / f"{user_id}.jpg"
 
-    async def cookies_for(self, work_dir: Path) -> Path | None:
+    async def cookies_for(self, work_dir: Path) -> cookies.CookieGrant | None:
         """A private copy for one job: yt-dlp writes its cookie file back,
         and two downloads sharing one would corrupt it."""
-        text = await self.store.get("secret:cookies")
-        if not text:
-            return None
-        path = work_dir / ".cookies.txt"
-        await asyncio.to_thread(path.write_text, text, "utf-8")
-        return path
+        return await self.cookies.copy_for(work_dir)
+
+    async def tell_hold(self, user_id: int, deferred, minutes: int) -> None:
+        """Once per user and streak: a site refuses this server, its links wait."""
+        if not self.client:
+            return
+        from telebatch.bot import views
+        try:
+            await self.client.send_message(user_id, views.hold_notice(deferred.site, deferred.reason, minutes))
+        except Exception as e:
+            LOG.warning("Could not tell %s about the wait: %s", user_id, type(e).__name__)
 
     async def system(self) -> dict:
         return await self._system.get_or("s", lambda: asyncio.to_thread(

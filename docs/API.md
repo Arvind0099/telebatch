@@ -29,7 +29,7 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/history` | `?outcome=&limit=` (≤ 1000) | `events` |
 | GET | `/api/logs` | `?since=` | `entries`, `last` |
 | GET | `/api/logs/download` | | the masked log file |
-| GET | `/api/system` | | sync, backup, users, `settings` (values in use), `shown` (as text), `changed` (keys changed live), `clock`, `database`, `api` (`enabled`, `keys`, `open`) |
+| GET | `/api/system` | | sync, backup, users, `settings` (values in use), `shown` (as text), `changed` (keys changed live), `clock`, `database`, `api` (`enabled`, `keys`, `open`), `cookies`, `tools` |
 | GET | `/api/settings` | | `settings`: the live settings, see below |
 | PATCH | `/api/settings` | `key` and `value`, or `key` and `reset: true` | `setting`, `changed` (how many are), `clock` |
 | POST | `/api/backup` | `force` (optional) | `link`, `size`; 400 with the reason while the library file is damaged or a restore is pending (`force: true` overrides only the latter) |
@@ -47,6 +47,9 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/thumbs/{kind}.jpg` | | the default thumbnail (404 when none) |
 | PUT | `/api/thumbs/{kind}` | the picture itself (jpg, png, webp; ≤ 8 MB) | the same as `GET /api/thumbs` |
 | DELETE | `/api/thumbs/{kind}` | | the same as `GET /api/thumbs` (404 when none) |
+| GET | `/api/cookies` | | the cookie jar, see below |
+| PUT | `/api/cookies` | `text`: a Netscape `cookies.txt` (≤ 1 MB) | the same; 400 not a jar, 413 too big, 503 not saved |
+| DELETE | `/api/cookies` | | the same; 404 when none was set |
 
 ## New batch
 
@@ -68,6 +71,17 @@ unknown quality, a locked batch.
 Thumbnails: `kind` is `video` (videos and audio) or `document`. They are used for users
 without a `/thumb` of their own; `own` counts those who have one. 503 if the database did
 not answer (nothing was changed).
+
+The cookie jar is described by counts and dates only, never a name or a value: `set`,
+`valid`, `total`, `youtube` (YouTube/Google cookies), `login` (YouTube's sign-in
+cookies), `expires_at` (the earliest of those), `days_left`, `rejected_at` (when YouTube
+called them no longer valid, or `null`) and `tools`: `yt_dlp` (version), `ejs` (version of
+yt-dlp's challenge solver, `""` when missing), `deno` (`true` when the JavaScript runtime
+is there). `/api/system` has the same as `cookies`, and `tools`.
+
+`/api/status` also lists `holds`: sites that refuse this server right now (YouTube
+blocking its IP), each with `key`, `site`, `held` (links waiting), `left` (seconds),
+`until` and `streak` (waits in a row). See [YOUTUBE.md](YOUTUBE.md).
 
 Times in answers are Unix seconds (UTC). The dashboard formats them in the bot's
 `TIMEZONE`, which `/api/system` names in `clock`: `zone`, `label` (`IST`), `offset`

@@ -15,6 +15,7 @@ from html import escape
 
 from aiohttp import web
 
+from telebatch import cookies
 from telebatch.bot.views import QUALITIES
 from telebatch.core.apibatches import ApiError
 from telebatch.core.batchfile import clean_name, dump_batch, parse_batch
@@ -97,7 +98,7 @@ async def queue_snapshot(app) -> dict:
         "runs": [run_view(r, users.get(str(r.user_id), "")) for r in list(scheduler.runs.values())],
         "finished": [{"id": r.id, "name": r.name, "total": r.total, "finished": r.finished, "batch_id": r.batch_id,
                       "counts": {o.value: n for o, n in r.counts.items()}} for r in list(scheduler.finished)[::-1][:8]],
-        "slots": scheduler.slots(), "system": await app.system()}
+        "slots": scheduler.slots(), "system": await app.system(), "holds": scheduler.holds_view()}
 
 
 async def status(request: web.Request) -> web.Response:
@@ -348,7 +349,8 @@ async def system(request: web.Request) -> web.Response:
               database=database,
               users=[{"id": uid, "note": note} for uid, note in users.items()],
               api=await app.apibatches.summary(),
-              sources=[src.name for src in app.sources.sources], cookies=bool(await app.store.get("secret:cookies")),
+              sources=[src.name for src in app.sources.sources], cookies=await app.cookies.describe(),
+              tools=cookies.tools(),
               # The values in use (live over env), and which were changed live.
               settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
                         "ready_limit": s.ready_limit, "attempts": s.attempts, "split_mb": s.split_mb,
@@ -387,6 +389,30 @@ async def update_setting(request: web.Request) -> web.Response:
         return fail(NOT_SAVED, 503)
     return ok(setting=live.item(key), changed=sum(item["changed"] for item in live.describe(web_only=True)),
               clock=clock.describe())
+
+
+# ── cookies (counts and dates only: never a name's value) ───────────
+async def cookies_get(request: web.Request) -> web.Response:
+    return ok(**await app_of(request).cookies.describe())
+
+
+async def cookies_put(request: web.Request) -> web.Response:
+    # JSON escapes tabs and line ends: a 1 MB jar is up to about 3 MB here.
+    if (request.content_length or 0) > 3 * cookies.MAX_BYTES:
+        return fail(cookies.TOO_BIG, 413)
+    try:
+        return ok(**await app_of(request).cookies.save((await body(request)).get("text")))
+    except cookies.CookieError as e:
+        return fail(str(e), e.status)
+
+
+async def cookies_delete(request: web.Request) -> web.Response:
+    jar = app_of(request).cookies
+    try:
+        removed = await jar.clear()
+    except cookies.CookieError as e:
+        return fail(str(e), e.status)
+    return ok(**await jar.describe()) if removed else fail("No cookies are set.", 404)
 
 
 async def backup(request: web.Request) -> web.Response:
@@ -556,3 +582,6 @@ def register(r: web.UrlDispatcher) -> None:
     r.add_delete("/api/keys/{id}", drop_api_key)
     r.add_get("/api/apibatches", api_batches)
     r.add_post("/api/apibatches/{id}/cancel", cancel_api_batch)
+    r.add_get("/api/cookies", cookies_get)
+    r.add_put("/api/cookies", cookies_put)
+    r.add_delete("/api/cookies", cookies_delete)
