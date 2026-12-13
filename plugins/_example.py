@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 
 from telebatch.core.errors import JobError, PermanentError
 from telebatch.core.models import Lane
-from telebatch.sources import Fetched, FetchContext, Source
+from telebatch.sources import FetchContext, Fetched, Source
+from telebatch.utils.aio import in_thread
 
 
 class MySite(Source):
@@ -27,9 +28,14 @@ class MySite(Source):
                 raise JobError(f"the server answered {response.status}")  # is retried
             target = ctx.target("pdf")
             done = 0
-            with open(target, "wb") as out:
+            # Files are opened and written in a worker thread: a slow disk
+            # must never hold up the event loop the whole bot runs on.
+            out = await in_thread(open, target, "wb")
+            try:
                 async for chunk in response.content.iter_chunked(256 * 1024):
-                    out.write(chunk)
+                    await in_thread(out.write, chunk)
                     done += len(chunk)
                     ctx.progress.update(done, response.content_length or 0)
+            finally:
+                await in_thread(out.close)
         return Fetched(target)

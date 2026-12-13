@@ -78,8 +78,8 @@ async def split_video(path: Path, limit: int, work_dir: Path) -> list[Path]:
     if not info.duration:
         raise PermanentError("too big for Telegram and could not be split (unknown length)")
     size = path.stat().st_size
-    count = size // limit + 1
-    for count in (count, count + 1):  # uneven bitrate: one more part usually does it
+    fewest = size // limit + 1
+    for count in (fewest, fewest + 1):  # uneven bitrate: one more part usually does it
         parts = await _cut(path, info.duration, count, work_dir)
         if all(p.stat().st_size <= limit for p in parts):
             return parts

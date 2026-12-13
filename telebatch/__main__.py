@@ -76,7 +76,7 @@ def cli() -> int:
     if mode in ("-h", "--help", "help") or mode not in ("run", "demo", "check"):
         print(__doc__)
         return 0 if "help" in mode or mode == "-h" else 2
-    if sys.version_info < (3, 11):
+    if sys.version_info < (3, 11):  # noqa: UP036 - a clear message instead of a SyntaxError later
         print("Python 3.11 or newer is needed.", file=sys.stderr)
         return 2
     try:

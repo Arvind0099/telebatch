@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL
-from telebatch.sources.base import Fetched, FetchContext, Source, canonical_url, extension
+from telebatch.sources.base import FetchContext, Fetched, Source, canonical_url, extension
 from telebatch.utils.masking import mask
 from telebatch.utils.net import BlockedURL, check_host
 

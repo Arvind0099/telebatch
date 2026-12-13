@@ -16,7 +16,7 @@ from telebatch.core.scheduler import Scheduler
 from telebatch.db.sqlite import Database
 from telebatch.db.store import Store
 from telebatch.db.sync import SyncEngine
-from telebatch.sources import Fetched, FetchContext, Registry, Source
+from telebatch.sources import FetchContext, Fetched, Registry, Source
 
 SETTINGS = Settings(heavy_slots=2, light_slots=4, upload_slots=2, ready_limit=20, attempts=2,
                     job_timeout=30, stall_timeout=10, allow_private_urls=True)

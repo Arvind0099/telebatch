@@ -12,7 +12,7 @@ import pkgutil
 import sys
 from pathlib import Path
 
-from telebatch.sources.base import Fetched, FetchContext, Source
+from telebatch.sources.base import FetchContext, Fetched, Source
 
 __all__ = ["FetchContext", "Fetched", "Registry", "Source"]
 

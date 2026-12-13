@@ -5,17 +5,17 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 
-class Lane(str, Enum):
+class Lane(StrEnum):
     """Heavy work (videos) and light work (documents) have separate slots,
     so a two-second PDF never waits behind an hour-long lecture."""
     HEAVY = "heavy"
     LIGHT = "light"
 
 
-class State(str, Enum):
+class State(StrEnum):
     QUEUED = "queued"
     DOWNLOADING = "downloading"
     READY = "ready"          # downloaded, waiting for an upload slot
@@ -23,7 +23,7 @@ class State(str, Enum):
     DONE = "done"            # see Job.outcome
 
 
-class Outcome(str, Enum):
+class Outcome(StrEnum):
     UPLOADED = "uploaded"
     EXISTING = "existing"    # it was in the library already
     FAILED = "failed"

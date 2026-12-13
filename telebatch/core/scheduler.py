@@ -36,7 +36,7 @@ from telebatch.config import Settings
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
 from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
 from telebatch.db.store import Store
-from telebatch.sources import Fetched, FetchContext, Registry
+from telebatch.sources import FetchContext, Fetched, Registry
 from telebatch.storage import Storage
 from telebatch.utils.aio import in_thread
 from telebatch.utils.masking import mask

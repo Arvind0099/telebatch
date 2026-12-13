@@ -10,8 +10,7 @@ import aiohttp
 
 from telebatch.core.errors import JobError, PermanentError
 from telebatch.core.models import Lane
-from telebatch.sources.base import (AUDIO_EXT, DOC_EXT, VIDEO_EXT, Fetched, FetchContext, Source,
-                                    extension)
+from telebatch.sources.base import AUDIO_EXT, DOC_EXT, VIDEO_EXT, FetchContext, Fetched, Source, extension
 from telebatch.utils.aio import in_thread
 from telebatch.utils.net import BlockedURL, check_url
 
@@ -48,8 +47,7 @@ class DirectSource(Source):
                 if total and size < total:
                     raise aiohttp.ClientPayloadError(f"got {size} of {total} bytes")
                 break
-            except (aiohttp.ClientPayloadError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError,
-                    ConnectionResetError) as e:
+            except (TimeoutError, aiohttp.ClientPayloadError, aiohttp.ServerDisconnectedError, ConnectionResetError) as e:
                 # The connection broke half-way: continue where it stopped,
                 # as long as each try gets a little further.
                 now = part.stat().st_size if part.exists() else 0

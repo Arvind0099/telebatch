@@ -34,7 +34,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "S110"]
-ignore = ["B904", "E501", "ASYNC240", "S110", "B008"]
+# ASYNC109: proc.run and the HTTP helpers take a `timeout` on purpose: they
+# keep their own total and stall clocks, which asyncio.timeout can't express.
+ignore = ["B904", "E501", "ASYNC109", "ASYNC240", "S110", "B008"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S", "B"]
+# Tests may poll with short sleeps and build fixtures with blocking calls.
+"tests/*" = ["S", "B", "ASYNC110", "ASYNC221"]

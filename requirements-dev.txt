@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest>=8
-ruff>=0.5
+# New ruff minor versions add rules; move this pin on purpose.
+ruff>=0.17.7,<0.18

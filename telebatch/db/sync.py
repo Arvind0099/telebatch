@@ -154,7 +154,7 @@ class SyncEngine:
             await self.remote.push(changes)
             # Delete by sequence number: if a row changed again meanwhile its
             # note got a new number and survives.
-            await self.db.write(lambda c: c.executemany(
+            await self.db.write(lambda c, notes=notes: c.executemany(
                 "DELETE FROM outbox WHERE seq = ?", [(n,) for n in notes]) and None)
             sent += len(notes)
             self.last_push = time.time()
