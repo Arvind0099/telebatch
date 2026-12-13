@@ -7,7 +7,7 @@ free slots. The dispatcher itself never awaits, so it can't be interrupted
 half-way and needs no locks.
 
     submit → saved to the database → known files settled at once
-           → queued by lane and user → download slot → ready → upload slot
+           → queued by lane and user → download slot → [processing slot] → ready → upload slot
 
 Rules
 * `_settle` is the only way a job ends. It sets the outcome before its first
@@ -15,7 +15,9 @@ Rules
 * Files already in the library never take a slot.
 * The same file asked for twice at the same time is fetched once.
 * Finished downloads waiting for upload are limited, so a fast source can't
-  fill the disk.
+  fill the disk. Files waiting for or in post-processing count among them.
+* A file is ready (uploadable) only after post-processing. Processing is a
+  stage of its own: the download slot is free before it starts.
 * While stopping, nothing is settled: the queue in the database stays as it
   is and the next start continues.
 * Slot counts are live settings, read on every dispatch: a raise starts
@@ -50,6 +52,7 @@ from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
 from telebatch.core.variables import Variables
 from telebatch.db.integrity import is_damage
 from telebatch.db.store import Store
+from telebatch.postprocess import Pipeline, mark_processing
 from telebatch.sources import FetchContext, Fetched, Registry
 from telebatch.storage import Storage
 from telebatch.utils.aio import in_thread
@@ -96,16 +99,58 @@ class LaneQueue:
         return sum(len(line) for line in self._lines.values())
 
 
+class _Turns:
+    """Downloads waiting for post-processing, (job, fetched, source): one
+    line per user, served in turn. Each entry holds a place in READY_LIMIT;
+    whoever removes one gives that place back."""
+
+    def __init__(self) -> None:
+        self._lines: OrderedDict[int, deque[tuple]] = OrderedDict()
+
+    def push(self, user_id: int, entry: tuple) -> None:
+        self._lines.setdefault(user_id, deque()).append(entry)
+
+    def pop(self) -> tuple | None:
+        if not self._lines:
+            return None
+        user_id, line = next(iter(self._lines.items()))
+        entry = line.popleft()
+        self._lines.move_to_end(user_id)
+        if not line:
+            del self._lines[user_id]
+        return entry
+
+    def drop_ended(self) -> int:
+        """Remove entries whose job has ended (cancelled while it waited) and
+        say how many. Otherwise they would hold their places until a slot
+        is free, and a long processing job would pause every download."""
+        dropped = 0
+        for user_id in list(self._lines):
+            line = self._lines[user_id]
+            kept = deque(entry for entry in line if entry[0].outcome is None)
+            dropped += len(line) - len(kept)
+            if kept:
+                self._lines[user_id] = kept  # an existing key keeps its turn
+            else:
+                del self._lines[user_id]
+        return dropped
+
+    def __len__(self) -> int:
+        return sum(len(line) for line in self._lines.values())
+
+
 class Scheduler:
     def __init__(self, settings: Settings | Runtime, store: Store, sources: Registry, storage: Storage,
                  http: aiohttp.ClientSession,
                  cookies: Callable[[Path], Awaitable[Any]] | None = None,
-                 variables: Variables | None = None):
+                 variables: Variables | None = None, processors: Pipeline | None = None):
         """`cookies(work_dir)` gives a job its private copy of the jar: None,
-        or an object with `.path` and `.rejected()` (cookies.CookieGrant)."""
+        or an object with `.path` and `.rejected()` (cookies.CookieGrant).
+        `processors`: post-processing between download and upload (postprocess/)."""
         self.settings, self.store, self.sources, self.storage = settings, store, sources, storage
         self._http, self._cookies = http, cookies
         self.variables = variables                  # {{NAME}} in links, automatic headers
+        self.processors = processors if processors is not None else Pipeline()
         self.runs: dict[str, Run] = {}              # active batches
         self.finished: deque[Run] = deque(maxlen=KEEP_FINISHED)
         self.on_finished: list[Callable[[Run], Awaitable[None]]] = []
@@ -114,7 +159,9 @@ class Scheduler:
         self._downloading: dict[str, Job] = {}
         self._uploading: dict[str, Job] = {}
         self._ready: OrderedDict[int, deque[tuple[Job, Fetched, str]]] = OrderedDict()
-        self._ready_count = 0
+        self._ready_count = 0                       # in _ready or waiting for processing
+        self._processing: dict[str, Job] = {}
+        self._to_process = {lane: _Turns() for lane in Lane}
         self._active_files: dict[str, Job] = {}     # file_id → the job that fetches it
         self._parked: dict[str, list[Job]] = {}     # file_id → jobs waiting for that one
         self._released: list[Job] = []              # parked jobs whose file has arrived
@@ -332,6 +379,7 @@ class Scheduler:
             self._wake.clear()
             try:
                 self._fill_uploads()
+                self._fill_processing()
                 self._fill_downloads()
             except Exception:
                 LOG.exception("Dispatcher error")
@@ -342,7 +390,7 @@ class Scheduler:
         busy = Counter(job.lane for job in self._downloading.values())
         for lane, queue in self._waiting.items():
             while busy[lane] < self._limit(lane) and not self._stopping:
-                if self._ready_count >= self.settings.ready_limit:
+                if self._ready_count + len(self._processing) >= self.settings.ready_limit:
                     return  # uploads are behind; every finished upload wakes us again
                 job = queue.pop()
                 if job is None:
@@ -370,6 +418,27 @@ class Scheduler:
             job.state, job.stage = State.UPLOADING, "upload"
             job.progress.start("Uploading", stage="uploading")
             self._start(job, self._uploading, self._upload_worker(job, fetched, source))
+
+    def _fill_processing(self) -> None:
+        """Each lane has PROCESS_SLOTS of its own: a document is never
+        processed behind a video."""
+        limit = self.settings.process_slots
+        busy = Counter(job.lane for job in self._processing.values())
+        for lane, line in self._to_process.items():
+            self._ready_count -= line.drop_ended()
+            while busy[lane] < limit and not self._stopping:
+                entry = line.pop()
+                if entry is None:
+                    break
+                job, fetched, source = entry
+                self._ready_count -= 1
+                if job.outcome is not None:  # cancelled while it waited
+                    continue
+                # Its place in READY_LIMIT is now its entry in _processing, which
+                # _start removes however the task ends, even cancelled before
+                # its first step (when its own finally never runs).
+                busy[lane] += 1
+                self._start(job, self._processing, self._process_worker(job, fetched, source))
 
     def _start(self, job: Job, slots: dict[str, Job], coro) -> None:
         """Run a worker; it holds its slot exactly as long as its task lives."""
@@ -400,6 +469,14 @@ class Scheduler:
             await self.store.queue_running(job)
             fetched, source = await self._fetch(job)
             job.note = fetched.note
+            if await self._wants_processing(job, fetched):
+                # Counted toward READY_LIMIT from now on. This task ends here,
+                # so its download slot goes to the next file at once.
+                job.state = State.PROCESSING
+                mark_processing(job, "Waiting to process")
+                self._to_process[job.lane].push(job.user_id, (job, fetched, source))
+                self._ready_count += 1
+                return
             job.state = State.READY
             job.progress.start("Waiting for upload", stage="waiting")
             self._ready.setdefault(job.user_id, deque()).append((job, fetched, source))
@@ -411,6 +488,29 @@ class Scheduler:
         except Exception as e:
             if not isinstance(e, JobError):
                 LOG.exception("Unexpected error while fetching %s", job.title)
+            await self._fail(job, e)
+
+    async def _wants_processing(self, job: Job, fetched: Fetched) -> bool:
+        if not self.processors:
+            return False
+        ctx = await self.processors.context(job, fetched, self._work_dir(job), self.settings)
+        return ctx is not None and await self.processors.wanted(ctx)
+
+    async def _process_worker(self, job: Job, fetched: Fetched, source: str) -> None:
+        """Never fails the file: a processor that goes wrong leaves it as it
+        was (Pipeline.run). Only a bug here ends in _fail."""
+        try:
+            ctx = await self.processors.context(job, fetched, self._work_dir(job), self.settings)
+            if ctx is not None:
+                fetched = await self.processors.run(ctx)
+            job.state = State.READY
+            job.progress.start("Waiting for upload", stage="waiting")
+            self._ready.setdefault(job.user_id, deque()).append((job, fetched, source))
+            self._ready_count += 1  # counted twice until this task's slot is freed: on the safe side
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            LOG.exception("Unexpected error while processing %s", job.title)
             await self._fail(job, e)
 
     async def _fetch(self, job: Job) -> tuple[Fetched, str]:
@@ -839,8 +939,11 @@ class Scheduler:
         out = {lane.value: {"busy": busy[lane], "limit": self._limit(lane),
                             "waiting": len(self._waiting[lane]) + held[lane]}
                for lane in Lane}
+        to_process = sum(len(line) for line in self._to_process.values())
         out["upload"] = {"busy": len(self._uploading), "limit": self.settings.upload_slots,
-                         "waiting": self._ready_count}
+                         "waiting": self._ready_count - to_process}
+        out["process"] = {"busy": len(self._processing), "limit": self.settings.process_slots * len(Lane),
+                          "waiting": to_process}
         return out
 
     def runs_of(self, user_id: int) -> list[Run]:

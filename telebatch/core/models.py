@@ -20,6 +20,7 @@ class Lane(StrEnum):
 class State(StrEnum):
     QUEUED = "queued"
     DOWNLOADING = "downloading"
+    PROCESSING = "processing"  # downloaded, being changed or waiting for it (postprocess/)
     READY = "ready"          # downloaded, waiting for an upload slot
     UPLOADING = "uploading"
     DONE = "done"            # see Job.outcome
@@ -149,7 +150,7 @@ class Job:
         p = self.progress
         if self.state is State.DOWNLOADING:
             down, up = p.percent / 100, 0.0
-        elif self.state is State.READY:
+        elif self.state in (State.PROCESSING, State.READY):  # downloaded: processing moves no bytes
             down, up = 1.0, 0.0
         elif self.state is State.UPLOADING:
             down, up = 1.0, (max(p.part, 1) - 1 + p.percent / 100) / max(p.parts, 1)
@@ -263,6 +264,8 @@ def stage_of(job: Job) -> str:
         return "queued"
     if job.state is State.READY:
         return "waiting"
+    if job.state is State.PROCESSING:  # post-processing, or waiting for it (postprocess/)
+        return "processing"
     if job.state is State.DONE:
         return job.outcome.value if job.outcome else ""
     p = job.progress

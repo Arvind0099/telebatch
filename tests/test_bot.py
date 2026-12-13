@@ -787,6 +787,43 @@ class BotTest(CoreTest):
         await reporter.tick(5000.0)
         self.assertEqual((len(self.client.replies), len(message.edits)), (replies, 1))
 
+    async def test_watermark_command(self):
+        store = self.app.store
+        for user in (SUDO, USER):  # the owner's alone
+            self.assertIsNone(await self.say("/watermark on", user))
+            self.assertEqual((await self.press("wm:on", user=user)).alerts, [("You have no access.", True)])
+        self.assertIsNone(await store.get("setting:pdf_mark_enabled"))
+        card = await self.say("/watermark", OWNER)
+        self.assertIn("PDF watermark: off", card.text)
+        self.assertIn("wm:on", card.buttons())
+        self.assertTrue(all(len(data.encode()) <= 64 for data in card.buttons()))
+        card = await self.say("/watermark on", OWNER)
+        self.assertIn("PDF watermark: on", card.text)
+        self.assertIn("Nothing is written yet", card.text)
+        card = await self.say("/watermark text <b>Library</b> & co", OWNER)
+        self.assertIn("&lt;b&gt;Library&lt;/b&gt; &amp; co", card.text)
+        self.assertNotIn("Nothing is written yet", card.text)
+        self.assertEqual(await store.get("setting:pdf_mark_text"), "<b>Library</b> & co")
+        for wrong, why in (("text हिंदी", "Latin letters"), ("strength 1", "3 to 100"), ("size big", "whole number"),
+                           ("style sideways", "choose one of"), ("sideways", "Usage")):
+            self.assertIn(why, (await self.say(f"/watermark {wrong}", OWNER)).text, wrong)
+        self.assertEqual(await store.get("setting:pdf_mark_text"), "<b>Library</b> & co", "a refused value changes nothing")
+        card = await self.say("/watermark strength 35%", OWNER)
+        self.assertIn("Strength <b>35%</b>", card.text)
+        query = await self.press("wm:style:tiled", Message(self.client), OWNER)
+        labels = [b.text for row in query.message.markup.inline_keyboard for b in row]
+        self.assertIn("● tiled", labels)
+        self.assertEqual((await store.get("setting:pdf_mark_style"), query.alerts), ("tiled", [("Saved", False)]))
+        await self.press("wm:color:red", query.message, OWNER)
+        self.assertIn("colour <b>red</b>", query.message.text)
+        await self.press("wm:off", query.message, OWNER)
+        self.assertIn("PDF watermark: off", query.message.text)
+        card = await self.say("/watermark text", OWNER)  # alone: no text
+        self.assertIn("Text: <i>none</i>", card.text)
+        await self.say("/watermark reset", OWNER)
+        for key in ("pdf_mark_enabled", "pdf_mark_text", "pdf_mark_style", "pdf_mark_color", "pdf_mark_opacity"):
+            self.assertIsNone(await store.get(f"setting:{key}"), key)  # back to the environment's values
+
     # ── storage ─────────────────────────────────────────────────────
     async def test_telegram_upload_retries_the_send_only(self):
         storage = TelegramStorage(self.client, replace(SETTINGS, storage_chat=-1001234, split_mb=1), self.app.user_options)

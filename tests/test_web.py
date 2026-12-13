@@ -18,11 +18,22 @@ from telebatch.app import App
 from telebatch.config import Settings, live_specs
 from telebatch.core.live import KV_PREFIX, LiveSettings, Setting
 from telebatch.db.sqlite import STARTING, NotReady
+from telebatch.postprocess import pdfmark
 from telebatch.utils import clock
 from telebatch.web.security import ATTEMPTS, Sessions, same
 from tests.helpers import CoreTest, damage, fill
 
 PASSWORD = "correct horse"
+
+
+def real_pdf() -> bytes:
+    import io
+
+    import pikepdf
+    pdf, out = pikepdf.new(), io.BytesIO()
+    pdf.add_blank_page()
+    pdf.save(out)
+    return out.getvalue()
 
 
 class WebTest(CoreTest):
@@ -62,6 +73,8 @@ class WebTest(CoreTest):
         await self.gate.wait()
         if "missing" in request.path:
             return web.Response(status=404)
+        if "real" in request.path:  # a PDF pikepdf can read
+            return web.Response(body=await asyncio.to_thread(real_pdf), content_type="application/pdf")
         return web.Response(body=b"%PDF " + request.path.encode() * 50, content_type="application/pdf")
 
     async def call(self, method, path, body=None, header=True, status=200):
@@ -649,6 +662,64 @@ class WebTest(CoreTest):
         self.assertEqual([(h["key"], h["site"], h["held"], h["streak"]) for h in status["holds"]], [("youtube", "youtube", 0, 1)])
         self.assertTrue(590 < status["holds"][0]["left"] <= 600)
         self.assertGreater(status["holds"][0]["until"], time.time())
+
+    async def test_watermark_settings(self):
+        await self.login()
+        got = await self.call("GET", "/api/postprocess")
+        by = {o["key"]: o for o in got["options"]}
+        self.assertEqual((by["pdf_mark_enabled"]["value"], by["pdf_mark_text"]["value"]), (False, ""))
+        self.assertEqual(by["pdf_mark_style"]["choices"], list(pdfmark.STYLES))
+        self.assertEqual((by["pdf_mark_opacity"]["lo"], by["pdf_mark_opacity"]["hi"]), (3, 100))
+        self.assertEqual(got["colors"]["red"], [0.8, 0.05, 0.05])
+        self.assertEqual(got["processors"], ["pdf-watermark"])
+        for change, why in (({"pdf_mark_text": "हिंदी"}, "Latin letters"), ({"pdf_mark_text": "x" * 81}, "80"),
+                            ({"pdf_mark_text": "two\nlines"}, "line breaks"), ({"pdf_mark_text": 5}, "text is needed"),
+                            ({"pdf_mark_opacity": 101}, "3 to 100"), ({"pdf_mark_opacity": 1.5}, "whole number"),
+                            ({"pdf_mark_size": True}, "whole number"), ({"pdf_mark_size": 20}, "25 to 200"),
+                            ({"pdf_mark_style": "sideways"}, "choose one of"), ({"pdf_mark_color": ["red"]}, "choose one of"),
+                            ({"pdf_mark_enabled": "maybe"}, "on or off"), ({}, "Nothing to change"),
+                            ({"pdf_mark_opacity": 50, "pdf_mark_style": "sideways"}, "choose one of")):
+            self.assertIn(why, (await self.call("PUT", "/api/postprocess", change, status=400))["error"], change)
+        self.assertEqual(await self.call("PUT", "/api/postprocess", {"<b>x</b>": 1}, status=404),
+                         {"ok": False, "error": "Unknown setting."})
+        await self.call("PUT", "/api/postprocess", {"pdf_mark_enabled": True}, header=False, status=403)
+        again = {o["key"]: o for o in (await self.call("GET", "/api/postprocess"))["options"]}
+        self.assertFalse(any(o["changed"] for o in again.values()), "a refused request stores nothing, not even its good half")
+
+        saved = await self.call("PUT", "/api/postprocess", {"pdf_mark_enabled": True, "pdf_mark_text": "  <Library> & co  ",
+                                                            "pdf_mark_opacity": "40%", "pdf_mark_style": "Tiled"})
+        by = {o["key"]: o for o in saved["options"]}
+        self.assertEqual([by[k]["value"] for k in ("pdf_mark_enabled", "pdf_mark_text", "pdf_mark_opacity", "pdf_mark_style")],
+                         [True, "<Library> & co", 40, "tiled"])
+        self.assertTrue(by["pdf_mark_text"]["changed"] and not by["pdf_mark_size"]["changed"])
+        await self.shutdown()
+        await self.boot()  # a change survives a restart
+        await self.login()
+        by = {o["key"]: o for o in (await self.call("GET", "/api/postprocess"))["options"]}
+        self.assertEqual((by["pdf_mark_text"]["value"], by["pdf_mark_opacity"]["value"]), ("<Library> & co", 40))
+        await self.call("PUT", "/api/postprocess", {"pdf_mark_opacity": None})  # back to the environment's value
+        by = {o["key"]: o for o in (await self.call("GET", "/api/postprocess"))["options"]}
+        self.assertEqual((by["pdf_mark_opacity"]["value"], by["pdf_mark_opacity"]["changed"]), (20, False))
+        # The same live settings as the Settings page and /control: one store, one set of values.
+        listed = {s["key"]: s for s in (await self.call("GET", "/api/settings"))["settings"]}
+        self.assertEqual((listed["pdf_mark_text"]["value"], listed["pdf_mark_text"]["group"]), ("<Library> & co", "PDF watermark"))
+        self.assertIn("process_slots", listed)
+        await self.call("PATCH", "/api/settings", {"key": "pdf_mark_size", "value": 150})
+        by = {o["key"]: o for o in (await self.call("GET", "/api/postprocess"))["options"]}
+        self.assertEqual((by["pdf_mark_size"]["value"], self.app.settings.pdf_mark_size), (150, 150))
+        with mock.patch.object(self.app.store, "set", mock.AsyncMock(side_effect=sqlite3.OperationalError("disk I/O"))):
+            r = await self.call("PUT", "/api/postprocess", {"pdf_mark_size": 175}, status=503)
+        self.assertIn("Not saved", r["error"])
+        self.assertEqual(self.app.settings.pdf_mark_size, 150, "nothing changed")
+
+        if not pdfmark.available():
+            return
+        await self.submit("Notes", "real.pdf", "fake.pdf")
+        await self.quiet()
+        stored = {p.name.split(".")[0]: p.read_bytes() for p in (self.app.settings.data_dir / "storage").rglob("*.pdf")}
+        self.assertIn(b"/TbMark", stored["real"], "marked on the way through")
+        self.assertEqual(stored["fake"], b"%PDF " + b"/fake.pdf" * 50, "unreadable: uploaded as it came")
+        self.assertEqual((await self.call("GET", "/api/status"))["finished"][0]["counts"], {"uploaded": 2})
 
     async def test_odd_input(self):
         await self.login()

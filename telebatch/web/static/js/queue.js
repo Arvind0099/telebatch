@@ -110,9 +110,9 @@ export function mount(page) {
     $('.idx', el).textContent = j.position;
     const name = $('.name', el); name.textContent = j.title; name.title = j.url;
     const active = j.state === 'downloading' || j.state === 'uploading';
-    $('.meta', el).textContent = active ? [j.phase, j.percent ? j.percent + '%' : '', j.total ? `${size(j.done)} of ${size(j.total)}` : j.done ? size(j.done) : '',
+    $('.meta', el).textContent = j.state === 'processing' ? j.phase || 'Processing' : active ? [j.phase, j.percent ? j.percent + '%' : '', j.total ? `${size(j.done)} of ${size(j.total)}` : j.done ? size(j.done) : '',
       j.speed ? size(j.speed) + '/s' : '', j.eta ? span(j.eta) + ' left' : ''].filter(Boolean).join(' · ') : (j.state === 'queued' && j.phase) || (j.lane === 'light' ? 'Document' : 'Media');
-    $('.bar>i', el).style.width = (active ? j.percent : j.state === 'ready' ? 100 : 0) + '%';
+    $('.bar>i', el).style.width = (active ? j.percent : j.state === 'ready' || j.state === 'processing' ? 100 : 0) + '%';
     const st = $('.st', el);
     st.dataset.stage = stage;
     st.classList.toggle('live', active && stage !== 'processing' && !!j.speed);  // only while bytes move
@@ -179,6 +179,7 @@ export function mount(page) {
     setNumber($('#waiting', page), d.runs.reduce((n, r) => n + r.waiting, 0));
     timeLeft(d.estimate);
     for (const [k, s] of Object.entries(d.slots)) {
+      if (!$(`#${k}B`, page)) continue;  // a kind without a tile (process: shown on the files)
       $(`#${k}B`, page).textContent = s.busy; $(`#${k}L`, page).textContent = s.limit; slots($(`#${k}S`, page), s.busy, s.limit);
     }
     const s = d.system;

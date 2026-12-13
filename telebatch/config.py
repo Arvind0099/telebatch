@@ -27,6 +27,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from telebatch.core.live import Setting
+from telebatch.postprocess.pdfmark import COLORS as MARK_COLORS
+from telebatch.postprocess.pdfmark import MAX_TEXT as MARK_MAX_TEXT
+from telebatch.postprocess.pdfmark import STYLES as MARK_STYLES
+from telebatch.postprocess.pdfmark import check_text as check_mark_text
 from telebatch.utils import clock, host, jsruntime
 
 # How long a shared link works: the choices of the Share dialog.
@@ -172,6 +176,16 @@ class Settings:
     block_wait_minutes: int = 30     # links of a site that refuses the server wait this long; 0 = fail them
     youtube_fallback_clients: str = "tv_samsung,web_embedded"  # one more try with these; "" = none ("off")
 
+    # Post-processing (postprocess/). All live; the watermark's six can also
+    # be changed with /watermark or on the System page (postprocess/options.py).
+    process_slots: int = 2
+    pdf_mark_enabled: bool = False
+    pdf_mark_text: str = ""
+    pdf_mark_style: str = "diagonal"
+    pdf_mark_color: str = "gray"
+    pdf_mark_opacity: int = 20
+    pdf_mark_size: int = 100
+
     # Dashboard
     host: str = "0.0.0.0"
     port: int = 8080
@@ -265,6 +279,13 @@ class Settings:
             missing_pieces_max_percent=r.live("missing_pieces_max_percent"),
             block_wait_minutes=r.live("block_wait_minutes"),
             youtube_fallback_clients=r.live("youtube_fallback_clients"),
+            process_slots=r.live("process_slots"),
+            pdf_mark_enabled=r.live("pdf_mark_enabled"),
+            pdf_mark_text=r.live("pdf_mark_text"),
+            pdf_mark_style=r.live("pdf_mark_style"),
+            pdf_mark_color=r.live("pdf_mark_color"),
+            pdf_mark_opacity=r.live("pdf_mark_opacity"),
+            pdf_mark_size=r.live("pdf_mark_size"),
             host=r.text("HOST", "127.0.0.1" if demo else d.host),
             port=r.number("PORT", d.port, 0, 65535),
             admin_user=r.text("ADMIN_USER", d.admin_user),
@@ -329,6 +350,10 @@ TUNABLES: tuple[Setting, ...] = (
     Setting("fragment_connections", "Pieces per video at once", "Speed", "int", None, lo=1, hi=32,
             short="Pieces at once", env="FRAGMENT_CONNECTIONS",
             help="Parts of one streamed (HLS/DASH) video yt-dlp fetches together. Applies to the next download."),
+    Setting("process_slots", "Files processed at once", "Speed", "int", None, lo=1, hi=16,
+            short="Processing", env="PROCESS_SLOTS",
+            help="Downloaded files changed before their upload (the PDF watermark) together, for videos and for "
+                 "documents each. Every open PDF takes memory; they count toward the finished files waiting."),
     # Reliability
     Setting("attempts", "Tries per file", "Reliability", "int", None, lo=1, hi=10,
             short="Tries", env="ATTEMPTS", help="Runs of a download before it counts as failed (passing errors only)."),
@@ -379,6 +404,24 @@ TUNABLES: tuple[Setting, ...] = (
             short="Fallback clients", env="YOUTUBE_FALLBACK_CLIENTS", check=fallback_clients,
             help="yt-dlp player clients for one more try at once after such a refusal, comma-separated "
                  "(tv_samsung,web_embedded). off: no second try. Applies to the next download."),
+    # PDF watermark (postprocess/, docs/CONFIGURATION.md). /watermark and the
+    # System page's card change the same values, with a preview.
+    Setting("pdf_mark_enabled", "PDF watermark", "PDF watermark", "bool", None,
+            short="Watermark", env="PDF_MARK_ENABLED",
+            help="Write a line of text on every page of downloaded PDFs (needs pikepdf). Files already in the "
+                 "library are not changed."),
+    Setting("pdf_mark_text", "Watermark text", "PDF watermark", "text", None, hi=MARK_MAX_TEXT, zero="none",
+            short="Text", env="PDF_MARK_TEXT", check=check_mark_text,
+            help="One line: Latin letters, digits and common symbols. Empty: nothing is written."),
+    Setting("pdf_mark_style", "Watermark style", "PDF watermark", "choice", None, choices=MARK_STYLES,
+            short="Style", env="PDF_MARK_STYLE", help="Where the text goes on the page."),
+    Setting("pdf_mark_color", "Watermark colour", "PDF watermark", "choice", None, choices=tuple(MARK_COLORS),
+            short="Colour", env="PDF_MARK_COLOR"),
+    Setting("pdf_mark_opacity", "Watermark strength", "PDF watermark", "int", None, lo=3, hi=100, step=5,
+            unit="%", short="Strength", env="PDF_MARK_OPACITY",
+            help="How much of the page shows through: low is faint."),
+    Setting("pdf_mark_size", "Watermark size", "PDF watermark", "int", None, lo=25, hi=200, step=25,
+            unit="%", short="Size", env="PDF_MARK_SIZE", help="Bigger or smaller than the style's own size."),
     # Sharing (pages as links at /s/<token>). SHARE_LINKS stays env-only.
     Setting("share_expiry", "Shared links last", "Sharing", "choice", None, choices=tuple(SHARE_EXPIRY),
             short="Links last", env="SHARE_EXPIRY",
@@ -398,8 +441,8 @@ TUNABLES: tuple[Setting, ...] = (
                  "acts for: every waiting file takes memory. 0 means no limit."),
 )
 _TUNABLE = {t.key: t for t in TUNABLES}
-# The four that size the scheduler: a change wakes its dispatcher.
-SLOT_KEYS = ("heavy_slots", "light_slots", "upload_slots", "ready_limit")
+# The ones that size the scheduler: a change wakes its dispatcher.
+SLOT_KEYS = ("heavy_slots", "light_slots", "upload_slots", "ready_limit", "process_slots")
 # Pyrogram fixes its parallel transfers when the client starts: the most
 # uploads /control may allow, so raising upload_slots needs no restart.
 UPLOAD_SLOTS_MAX: int = _TUNABLE["upload_slots"].hi

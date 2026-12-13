@@ -75,7 +75,7 @@ The *System* page lists the main values in use and marks the changed ones.
 | `BACKUP_CHAT` | `STORAGE_CHAT` | where backups go. The newest one is pinned; that is how a fresh server finds it |
 | `BACKUP_HOURS` | `24` | **live** · 0 turns automatic backups off |
 | `DB_CHECK_ON_START` | `true` | check the library file at every start (`PRAGMA quick_check`, a few seconds per GB) and repair it if it is damaged; the damaged file is kept beside it |
-| `PLUGINS_DIR` | `plugins` | your own sources |
+| `PLUGINS_DIR` | `plugins` | your own sources and processors |
 
 ## Pipeline
 
@@ -99,7 +99,44 @@ and `/control` accept.
 | `MAX_BATCH_FILE_MB` | 4 | 1–50 | size of a batch file, or of the text of a New batch on the dashboard |
 | `AUTO_RESUME` | true | | continue by itself after a restart; otherwise `/resume` |
 | `MISSING_PIECES_MAX_PERCENT` | 20 | 0–100 | an HLS video whose server has lost pieces is uploaded without them, up to this share of the picture or the sound; above it the file fails. 0 = never leave pieces out. See [Missing pieces](#missing-pieces) |
+| `PROCESS_SLOTS` | 2 | 1–16 | files post-processed (the PDF watermark) at the same time, per lane (videos and documents separately). Waiting for or in processing counts toward `READY_LIMIT` |
 | `ALLOW_PRIVATE_URLS` | false | | env-only · allow links into private networks. Only if you trust every user |
+
+## Post-processing: the PDF watermark
+
+A line of text on every page of downloaded PDFs. Off by default. The pages are not
+re-rendered or recompressed: the mark is a small drawing on top (built-in
+Helvetica-Bold, nothing embedded), so text stays searchable and a 1,000-page book
+takes about a second. The file is checked before it replaces the original;
+password-protected and digitally signed PDFs are left alone, and if anything goes
+wrong the original is uploaded. A file counts as a PDF by its content, not its name.
+
+It needs **pikepdf**, an optional package: `pip install -r requirements-pdf.txt`
+(or the `pdf` extra). The Docker image has it unless built with
+`--build-arg PDF_WATERMARK=false`. Without it PDFs are uploaded unmarked, with a
+warning; `python -m telebatch check` says whether it is there. Where to install it:
+[DEPLOY.md](DEPLOY.md#the-pdf-watermark-optional).
+
+All six are **live** (group *PDF watermark*): besides `/control` and the *Settings*
+page, the owner changes them with `/watermark` (on, off, text, style, colour, strength,
+size, reset; buttons for style and colour) or on the *System* page's card, which shows a
+preview of a page and a slide. The card saves all its changes together, after checking
+every one. Changes apply to PDFs downloaded from then on. Files already in the library
+are settled as *known* and stay as they are: send the batch again with "download again"
+(`/settings`) to redo them.
+
+| Name | Default | Range | Meaning |
+|---|---|---|---|
+| `PDF_MARK_ENABLED` | false | | write the watermark |
+| `PDF_MARK_TEXT` | – | 80 characters | the text, one line. Latin letters, digits and common symbols (Windows-1252: `© ® € – “ ”` and accents are fine; Hindi, Chinese or emoji are refused). Empty: nothing is written even when enabled |
+| `PDF_MARK_STYLE` | `diagonal` | | `diagonal` (corner to corner), `center`, `tiled` (repeated, at most about 300 times a page), `bottom`, `top`, `corner` (bottom right) |
+| `PDF_MARK_COLOR` | `gray` | | `gray`, `black`, `red`, `blue` |
+| `PDF_MARK_OPACITY` | 20 | 3–100 | strength in %: low is faint |
+| `PDF_MARK_SIZE` | 100 | 25–200 | size in % of the style's own. The text is fitted to each page |
+
+Rotated pages, cropped pages and owner-only restrictions (no printing, …) are
+respected. Your own processors (a converter, a different mark) go into `plugins/`,
+like sources: docs/ADDING_A_SOURCE.md.
 
 ## Dashboard
 
@@ -181,6 +218,9 @@ the batch summary and the history on the dashboard.
 
 Slots are live: try a value with `/control` or the *Settings* page and watch
 memory on the *System* page before you put it in the environment.
+
+With the PDF watermark on, up to `PROCESS_SLOTS` PDFs per lane are open at once (4 with
+the default 2), each taking some memory: on 512 MB, `PROCESS_SLOTS=1` is the safe choice.
 
 The *System* and *Queue* pages show the memory of the bot **and** of everything it
 started, which is what the server counts. `python -m telebatch check` compares the

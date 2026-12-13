@@ -1,0 +1,3 @@
+# Optional: the PDF watermark (/watermark, PDF_MARK_*). pikepdf bundles qpdf;
+# it is imported only when a PDF is marked. Not needed for anything else.
+pikepdf>=8

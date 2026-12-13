@@ -24,6 +24,7 @@ from telebatch.core.live import NOT_SAVED
 from telebatch.core.models import Job, Lane, Run, State, stage_of
 from telebatch.core.variables import SHARED, NotSaved, VarExists
 from telebatch.db.store import StoreError
+from telebatch.postprocess import options, pdfmark
 from telebatch.storage import thumbs
 from telebatch.utils import clock
 from telebatch.utils.masking import mask
@@ -85,7 +86,7 @@ def run_view(run: Run, name: str) -> dict:
             if waiting > QUEUE_PREVIEW:
                 continue
         shown.append(job)
-    order = {State.UPLOADING: 0, State.DOWNLOADING: 1, State.READY: 2, State.QUEUED: 3}
+    order = {State.UPLOADING: 0, State.DOWNLOADING: 1, State.PROCESSING: 1, State.READY: 2, State.QUEUED: 3}
     shown.sort(key=lambda j: (order.get(j.state, 9), j.position))
     left = {"total": run.open, "heavy": heavy, "light": run.open - heavy}
     return {"id": run.id, "name": run.name, "user_id": str(run.user_id), "user": name, "total": run.total,
@@ -589,6 +590,39 @@ async def drop_thumb(request: web.Request) -> web.Response:
     return ok(**await app.thumbs_info())
 
 
+# ── post-processing: the PDF watermark's card ───────────────────────
+def postprocess_view(app) -> dict:
+    """The six watermark settings as /api/settings has them, and what the
+    card's preview needs."""
+    return {"options": options.describe(app.live), "pdf_ready": pdfmark.available(),
+            "colors": pdfmark.COLORS, "processors": [p.name for p in app.processors.processors],
+            "process_slots": app.settings.process_slots}
+
+
+async def get_postprocess(request: web.Request) -> web.Response:
+    return ok(**postprocess_view(app_of(request)))
+
+
+async def put_postprocess(request: web.Request) -> web.Response:
+    """{key: value, …}; null puts a key back to the environment's value.
+    Everything is checked before anything is stored (live settings)."""
+    app, data = app_of(request), await body(request)
+    if not data:
+        return fail("Nothing to change.")
+    try:
+        checked = options.check(app.live, data)
+    except KeyError:
+        return fail("Unknown setting.", 404)  # the key is not echoed back
+    except ValueError as e:
+        return fail(str(e))
+    try:
+        await options.apply(app.live, checked, by="dashboard")
+    except Exception:
+        LOG.exception("The watermark settings could not be saved")
+        return fail(NOT_SAVED, 503)
+    return ok(**postprocess_view(app))
+
+
 def register(r: web.UrlDispatcher) -> None:
     r.add_get("/api/status", status)
     r.add_get("/api/stream", stream)
@@ -631,3 +665,5 @@ def register(r: web.UrlDispatcher) -> None:
     r.add_put("/api/cookies", cookies_put)
     r.add_delete("/api/cookies", cookies_delete)
     r.add_get("/api/runs/{id}/remaining", remaining)
+    r.add_get("/api/postprocess", get_postprocess)
+    r.add_put("/api/postprocess", put_postprocess)

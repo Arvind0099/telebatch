@@ -315,3 +315,23 @@ dialog.side[open]{animation:slidein .28s cubic-bezier(.2,.8,.2,1)}@keyframes sli
 /* variables (System page) */
 .vhelp{margin:6px 0 2px}.varrow{align-items:flex-start}.varrow .vname{gap:8px;margin-bottom:2px}.vacts{flex:none;gap:6px}
 @media (max-width:640px){.varrow>.grow{flex-basis:100%;order:0}.vacts{width:100%;justify-content:flex-end}}
+
+/* PDF watermark card (system page, js/watermark.js). The page stays white in every theme: it is paper */
+.wm{display:grid;grid-template-columns:minmax(220px,340px) 1fr;gap:24px;align-items:start;margin-top:14px}
+.wm-preview{margin:0;display:grid;gap:8px}.wm-preview figcaption{gap:8px}
+.wm-big svg{display:block;width:100%;height:auto;border-radius:12px;border:1px solid var(--line2);box-shadow:0 22px 50px -30px #000}
+.wm-form{display:grid;gap:16px;min-width:0}.wm-form .label{display:block;margin-bottom:6px}.wm-form .row .field{flex:1}
+.wm-styles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+.wm-styles button{display:grid;gap:5px;padding:6px 6px 5px;border-radius:12px;border:1px solid var(--line2);background:var(--raise);cursor:pointer;font-size:12px;font-weight:600;color:var(--muted);transition:.18s}
+.wm-styles button:hover{border-color:var(--a1)}.wm-styles button[aria-pressed=true]{border-color:var(--a1);color:var(--text);box-shadow:0 0 0 3px color-mix(in srgb,var(--a1) 24%,transparent)}
+.wm-thumb svg{display:block;width:100%;height:auto;border-radius:5px}
+.wm-page{fill:#fff}.wm-bar{fill:#e2e2ea}.wm-bar.t{fill:#c4c4d2}.wm-ink text{font-family:Helvetica,Arial,sans-serif;font-weight:700;white-space:pre}
+.wm-colors{display:flex;gap:10px}.wm-colors button{width:32px;height:32px;border-radius:50%;border:2px solid var(--line2);background:var(--c);cursor:pointer;transition:.18s}
+.wm-colors button[aria-pressed=true]{border-color:var(--text);box-shadow:0 0 0 3px var(--tile2) inset}
+.wm-row{display:grid;grid-template-columns:96px 1fr 52px;align-items:center;gap:12px}.wm-row .label{margin:0}.wm-row b{text-align:right}
+.wm-row input[type=range]{width:100%;accent-color:var(--a1);cursor:pointer}
+.wm-seg{display:inline-flex;gap:3px;padding:3px;border-radius:10px;background:var(--raise)}.wm-seg button{height:26px;padding:0 10px;border:0;border-radius:8px;background:none;font-size:12.5px;font-weight:600;color:var(--muted);cursor:pointer}.wm-seg button[aria-pressed=true]{background:var(--tile2);color:var(--text);box-shadow:0 2px 8px -4px #000}
+.wm-hint{font-size:13px;color:var(--warn)}.wm-hint code{font:12px var(--mono)}
+.jrow.processing .bar>i{background:linear-gradient(90deg,var(--a1),var(--warn))}
+@media (max-width:980px){.wm{grid-template-columns:1fr}.wm-preview{max-width:380px;width:100%;margin:0 auto}}
+@media (max-width:640px){.wm-styles{grid-template-columns:repeat(3,minmax(0,1fr))}.wm-row{grid-template-columns:76px 1fr 46px}}

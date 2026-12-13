@@ -21,6 +21,7 @@ telebatch/
     eta.py         time left: Rate, Pace, batch_eta (pure)
     failkinds.py   eight kinds of failure for the Failed page, its charts and the failure card (pure)
   sources/         link → file on disk (plugins)
+  postprocess/     change a downloaded file before the upload: the PDF watermark, plugin processors
   storage/         file → Telegram channel (or a folder in demo mode)
   db/
     schema.py      tables, triggers, migrations
@@ -49,8 +50,12 @@ deploy/            Docker entrypoint, systemd unit, install scripts for Linux, W
    awaits, so it needs no locks.
 4. A worker asks the best source to fetch into the job's own folder. If a source says
    `UnsupportedURL`, the next one tries.
-5. The finished download waits in a bounded line for an upload slot.
-6. After the upload the job is closed *first* and then recorded: file, batch entry,
+5. If a processor wants the file (the PDF watermark, a plugin), it waits for a
+   processing slot: the download slot is already free for the next file. Processing
+   can change the file but never fail it (`postprocess/__init__.py`).
+6. The finished file waits in a bounded line for an upload slot. Files waiting for
+   or in processing count toward that bound (`READY_LIMIT`).
+7. After the upload the job is closed *first* and then recorded: file, batch entry,
    event and removal from the queue in one transaction.
 
 ## Settings: environment and live
@@ -66,6 +71,8 @@ to follow a change.
 ```
 /control (bot/control.py), Settings page (PATCH /api/settings)
     → LiveSettings.set → parse → kv row (outbox → MongoDB) → memory → on_change callbacks
+/watermark, the System page's watermark card (PUT /api/postprocess)
+    → postprocess/options.check (all of them first) → LiveSettings.set / reset
 sync pull that merged kv rows, /restore → SyncEngine.after_merge → LiveSettings.reload
 ```
 
@@ -120,7 +127,9 @@ their links, read from the database by batch id and start time.
 | `_close` is the only place that ends a job, and it runs before any await | a cancel, a failure and a success can arrive in the same moment; one must win |
 | An upload Telegram accepted is always recorded, even during a cancel or shutdown | otherwise the file is in the channel and nobody knows |
 | While stopping, nothing is settled | the saved queue is what the next start continues from |
-| A slot belongs to a task (`_start`), not to a job | a job has two tasks, download and upload; sharing one release once leaked upload slots |
+| A slot belongs to a task (`_start`), not to a job | a job has up to three tasks, download, processing and upload; sharing one release once leaked upload slots |
+| A file is ready (uploadable) only after post-processing; the download slot is free before processing starts | the uploader takes a ready file at once, so a half-changed file would go out; a slot held through processing leaves the downloads idle |
+| Post-processing never fails a file and never replaces it before checking the result | a skipped or broken step uploads the original; a watermark is not worth a lost file |
 | The claim on a file (`_active_files`) is kept until its upload is recorded | in between, a second batch would neither find it in the library nor see it running |
 | Every job has its own folder, removed when it ends | nothing to clean up by name |
 | `asyncio.timeout`, never `wait_for` | on Python 3.11 `wait_for` can swallow a cancel |

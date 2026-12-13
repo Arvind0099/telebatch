@@ -2,6 +2,7 @@ import {$, $$, SHARING, api, ask, esc, fullTime, icon, latest, setNumber, size, 
 import {mountApiTile} from './apikeys.js';
 import {mountVars} from './vars.js';
 import {cookieState, mountCookies} from './cookies.js';
+import {mountWatermark} from './watermark.js';
 
 const KIND = {queue: 'Queue', library: 'Library', batch: 'Batch', failures: 'Failures', failure: 'Failure', logs: 'Log', history: 'History', system: 'System'};
 /* The next platform restart: a window (Heroku restarts a dyno once a day, 24 h
@@ -29,6 +30,7 @@ export function mount(page) {
   <div class="two"><section class="tile"><div class="top"><span class="label">Who has access</span><span class="gl">${icon('users')}</span></div><div id="users"></div><div class="row spaced"><button class="btn sm" id="addUser">${icon('plus')} Add user</button></div></section>
   <section class="tile"><div class="top"><span class="label">Settings · live</span><a class="btn sm" href="/settings">Change</a></div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>
   ${thumbTile()}
+  <section class="tile spaced" id="watermark" aria-label="PDF watermark"></section>
   <section class="tile spaced" id="varsTile" aria-label="Variables"></section>
   <section class="tile spaced" id="api" aria-label="API access"></section>`;
   const el = id => $('#' + id, page);
@@ -102,10 +104,11 @@ export function mount(page) {
   };
   load();
   mountVars($('#varsTile', page));
+  const leaveWatermark = mountWatermark($('#watermark', page));
   const apiTile = mountApiTile(el('api'));
   const stopThumbs = thumbs($('#thumbs', page));
   const timer = setInterval(() => { if (!document.hidden) { load(); apiTile.load(); } }, 15000);
-  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); stopThumbs(); jar.destroy(); };
+  return () => { clearInterval(timer); page.onclick = null; apiTile.stop(); stopThumbs(); jar.destroy(); leaveWatermark(); };
 }
 
 /* ── default thumbnails: one for videos, one for documents ── */

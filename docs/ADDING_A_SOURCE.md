@@ -108,5 +108,51 @@ masked as `<NAME>` in logs, commands and failures, but a value you transform you
 A plugin that fails to load is logged and skipped. Plugins run inside the bot with all
 its rights, so only use code you trust.
 
+## Changing a file before the upload
+
+A processor gets every downloaded file before it is uploaded and may change it: the
+built-in one writes the PDF watermark. Put a `Processor` subclass into a plugin file
+(the same file as a source, or its own); it is found like a source.
+
+```python
+import os
+
+from telebatch.postprocess import Processor, Skipped
+from telebatch.utils import proc
+
+
+class Mono(Processor):
+    name = "mono-audio"
+    phase = "Making it mono"   # shown on the live card
+    order = 50                 # lower runs first; the watermark is 100
+
+    async def applies(self, ctx):  # quick: no network
+        return ctx.fetched.kind == "audio"
+
+    async def run(self, ctx):
+        temp = ctx.work_dir / ("mono" + ctx.path.suffix)
+        result = await proc.run(["ffmpeg", "-v", "error", "-i", str(ctx.path), "-ac", "1", str(temp)])
+        if not result.ok or not temp.is_file() or not temp.stat().st_size:
+            raise Skipped("ffmpeg could not do it")  # the original is uploaded
+        os.replace(temp, ctx.path)                   # replace only after checking
+```
+
+| | |
+|---|---|
+| `applies(ctx)` | is this file mine, with the settings as they are now? Asked again right before `run` |
+| `run(ctx)` | change `ctx.path` in place and return `None`, or return a new `Fetched` for a file inside `ctx.work_dir` |
+| `raise Skipped("why")` | leave the file as it is (an info line in the log) |
+| any other exception | an error line; the file is uploaded as it was. A processor never fails a file |
+
+`ctx` has `job`, `fetched`, `path`, `work_dir`, `progress`, `settings` (live: read a
+value when you use it) and `options` (the watermark's settings, read for this file).
+Processing has its own slots
+(`PROCESS_SLOTS` per lane), and the download slot is free while it runs. Write the
+result beside the original and check it before you replace anything; run programs
+through `utils.proc.run` and blocking Python through `utils.aio.in_thread`, so a
+cancel can't leave anything writing into a folder that is being removed. A processor
+that takes longer than `JOB_TIMEOUT_MINUTES` is given up on (the original is
+uploaded).
+
 A built-in source goes into `telebatch/sources/` instead, with a test in
 `tests/test_sources.py` (it starts a real web server on your machine; no internet).

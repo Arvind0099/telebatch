@@ -23,6 +23,7 @@ LOG = logging.getLogger("telebatch.sources")
 class Registry:
     def __init__(self, sources: list[Source] | None = None):
         self.sources: list[Source] = list(sources or [])
+        self.plugin_modules: list = []  # plugin files that loaded; postprocess/ looks in them too
 
     @classmethod
     def discover(cls, plugins_dir: Path | None = None) -> Registry:
@@ -45,6 +46,7 @@ class Registry:
             sys.modules[name] = module
             spec.loader.exec_module(module)
             self._collect(module)
+            self.plugin_modules.append(module)
         except Exception:  # one broken plugin must not stop the bot
             LOG.exception("Plugin %s could not be loaded", path.name)
 

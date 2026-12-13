@@ -456,6 +456,21 @@ that one; `none` turns JavaScript off. Install one:
 | Termux | `pkg install nodejs-lts` (install.sh does it, and leaves deno out: it has no build for Android) |
 | anywhere | <https://docs.deno.com/runtime/getting_started/installation/> |
 
+## The PDF watermark (optional)
+
+The PDF watermark ([CONFIGURATION.md](CONFIGURATION.md#post-processing-the-pdf-watermark))
+needs pikepdf, an optional package (about 20 MB, loaded only while a PDF is marked).
+Without it everything else works and PDFs are uploaded unmarked, with a warning;
+`python -m telebatch check` says whether it is there.
+
+| Where | How |
+|---|---|
+| Docker, Heroku | the image has it. `docker build --build-arg PDF_WATERMARK=false .` leaves it out |
+| Linux without Docker | `sudo /opt/telebatch/.venv/bin/pip install -r /opt/telebatch/requirements-pdf.txt`, then `sudo systemctl restart telebatch` |
+| Windows | `.venv\Scripts\python -m pip install -r requirements-pdf.txt` in the TeleBatch folder, then start it again |
+| Termux | pikepdf has no ready-made build for Android: leave the watermark off |
+| installed as a package | `pip install ".[pdf]"` in the checkout (the `pdf` extra) |
+
 ## Moving to another server
 
 1. `/backup` on the old one.

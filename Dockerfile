@@ -8,6 +8,11 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt .
 RUN python -m venv /venv && /venv/bin/pip install --no-cache-dir -r requirements.txt
+# The PDF watermark (pikepdf, about 20 MB; loaded only while it is used).
+# Leave it out with: docker build --build-arg PDF_WATERMARK=false .
+ARG PDF_WATERMARK=true
+COPY requirements-pdf.txt .
+RUN if [ "$PDF_WATERMARK" = "true" ]; then /venv/bin/pip install --no-cache-dir -r requirements-pdf.txt; fi
 
 COPY deploy/entrypoint.sh /entrypoint.sh
 COPY telebatch telebatch

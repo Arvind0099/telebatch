@@ -4,14 +4,14 @@ description = "A batch file of links in, a tidy Telegram library out."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
-dynamic = ["version", "dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
 
 [build-system]
 requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["telebatch", "telebatch.bot", "telebatch.core", "telebatch.db", "telebatch.sources", "telebatch.storage", "telebatch.utils", "telebatch.web"]
+packages = ["telebatch", "telebatch.bot", "telebatch.core", "telebatch.db", "telebatch.postprocess", "telebatch.sources", "telebatch.storage", "telebatch.utils", "telebatch.web"]
 
 [tool.setuptools.package-data]
 "telebatch.web" = ["*.html", "static/*", "static/js/*"]
@@ -19,6 +19,8 @@ packages = ["telebatch", "telebatch.bot", "telebatch.core", "telebatch.db", "tel
 [tool.setuptools.dynamic]
 version = { attr = "telebatch.__version__" }
 dependencies = { file = ["requirements.txt"] }
+# pip install "telebatch[pdf]": the PDF watermark (pikepdf, imported only when it is used)
+optional-dependencies = { pdf = { file = ["requirements-pdf.txt"] } }
 
 [project.scripts]
 telebatch = "telebatch.__main__:cli"

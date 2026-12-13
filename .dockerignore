@@ -1,5 +1,6 @@
 *
 !requirements.txt
+!requirements-pdf.txt
 !telebatch
 !plugins
 !deploy/entrypoint.sh

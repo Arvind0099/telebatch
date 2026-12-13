@@ -55,6 +55,8 @@ async def check(settings: Settings) -> bool:
          'optional, YouTube needs it: pip install "yt-dlp[default,deno]"')
     ok, text = jsruntime.summary(settings.js_runtimes, runtimes)
     line(ok, text, "optional: install deno, or node 22 or newer (docs/DEPLOY.md)")
+    from telebatch.postprocess import pdfmark
+    line(pdfmark.available(), "pikepdf (PDF watermark)", "optional: pip install -r requirements-pdf.txt")
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         probe = settings.data_dir / ".probe"

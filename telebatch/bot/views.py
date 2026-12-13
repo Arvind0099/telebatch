@@ -100,6 +100,8 @@ def job_line(job: Job) -> str:
     head = f"{icon} <b>{job.position}.</b> {escape(clip(job.title, 60))}"
     if job.state is State.READY:
         return f"{head}\n      waiting for an upload slot"
+    if job.state is State.PROCESSING:  # downloaded; being changed or waiting for it (postprocess/)
+        return f"{head}\n      {escape(p.phase or 'processing')}"
     # Bytes moving: size, speed, time. Anything else (merging, waiting out a
     # limit, a retry): its own word, so no speed is shown that isn't there.
     moving = stage in ("downloading", "uploading") and p.speed > 0
@@ -131,7 +133,7 @@ def left_line(run: Run) -> str:
 def card(run: Run) -> str:
     """The live status of one batch."""
     c = run.counts
-    active = [j for j in run.jobs.values() if j.state in (State.DOWNLOADING, State.UPLOADING)]
+    active = [j for j in run.jobs.values() if j.state in (State.DOWNLOADING, State.PROCESSING, State.UPLOADING)]
     ready = sum(j.state is State.READY for j in run.jobs.values())
     head = [f"📦 <b>{escape(clip(run.name, 100))}</b>",
             f"{bar(run.percent, 16)} <b>{run.percent:.0f}%</b>  ({run.settled}/{run.total})", ""]
@@ -214,7 +216,7 @@ def overview(runs: list[Run], slots: dict, system: str, names: dict[int, str] | 
     lines = []
     for run in runs[:12]:
         who = f" · {escape(names[run.user_id])}" if names and run.user_id in names else ""
-        active = sum(j.state in (State.DOWNLOADING, State.UPLOADING) for j in run.jobs.values())
+        active = sum(j.state in (State.DOWNLOADING, State.PROCESSING, State.UPLOADING) for j in run.jobs.values())
         left = f" · ~{human_time(max(60, run.eta_s // 60 * 60))} left" if run.eta_s else ""
         lines += [f"📦 <b>{escape(clip(run.name, 60))}</b>{who}",
                   f"{bar(run.percent)} {run.percent:.0f}%  ({run.settled}/{run.total}, {active} active){left}", ""]
@@ -222,6 +224,9 @@ def overview(runs: list[Run], slots: dict, system: str, names: dict[int, str] | 
         lines += [f"… and {len(runs) - 12} more", ""]
     used = "   ".join(f"{label} {slots[k]['busy']}/{slots[k]['limit']}"
                       for k, label in (("heavy", "🎬"), ("light", "📄"), ("upload", "📤")))
+    process = slots.get("process") or {}
+    if process.get("busy") or process.get("waiting"):  # only while post-processing has work
+        used += f"   🛠 {process['busy']}/{process['limit']}"
     return clip("\n".join([*lines, used, "", system]), LIMIT)
 
 

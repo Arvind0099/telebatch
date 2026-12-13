@@ -17,6 +17,7 @@
     "TRUST_PROXY": { "description": "Heroku puts a proxy in front", "value": "true" },
     "HEAVY_SLOTS": { "description": "Videos at the same time (1 on a 512 MB dyno). A default: /control changes it live", "value": "1" },
     "FRAGMENT_CONNECTIONS": { "description": "Pieces of one HLS/DASH video fetched at once (lower on a 512 MB dyno). A default: /control changes it live", "value": "4", "required": false },
+    "PROCESS_SLOTS": { "description": "Files post-processed at once per lane, e.g. PDFs getting the watermark (1 on a 512 MB dyno). A default: /control changes it live", "value": "1", "required": false },
     "TIMEZONE": { "description": "Time zone for logs, dashboard and messages, like Asia/Kolkata or Europe/Berlin", "value": "UTC", "required": false },
     "DB_CHECK_ON_START": { "description": "Check the library file at every start and repair it if it is damaged", "value": "true", "required": false },
     "API_ENABLED": { "description": "Lets your own programs send batches to /api/v1 with a key made on the dashboard. Keys survive restarts here only with MONGO_URI", "value": "true", "required": false },

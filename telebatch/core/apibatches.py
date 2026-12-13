@@ -99,8 +99,8 @@ class ApiBatches:
                "finished_at": row["finished_at"] or None, "note": row["note"]}
         if run is not None and state in ("queued", "running"):
             states = Counter(job.state for job in list(run.jobs.values()))
-            out["active"] = {"downloading": states[State.DOWNLOADING], "ready": states[State.READY],
-                             "uploading": states[State.UPLOADING]}
+            out["active"] = {"downloading": states[State.DOWNLOADING], "processing": states[State.PROCESSING],
+                             "ready": states[State.READY], "uploading": states[State.UPLOADING]}
             out["eta_seconds"] = round(run.eta())
         return out
 

@@ -10,6 +10,13 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   back, see `core/eta.py`) and appends failures to `run.failures`.
 - Workers never send Telegram messages. Failures are shown by the reporter on the run's
   one failure card (no links on it; the links go only into the private `.txt`).
+- Post-processing (`postprocess/`) is a stage of its own (`State.PROCESSING`, stage
+  `processing`): a file is ready for upload only after it, and it never fails a file
+  (`Skipped` or any error → the original is uploaded). Write results beside the original,
+  check them, then `os.replace`. pikepdf is optional: import it only inside the function
+  that needs it. The watermark's values are live settings (group "PDF watermark");
+  `/watermark`, `/api/postprocess` and the System page's card change them through
+  `postprocess/options.py` → `LiveSettings`, never by writing kv rows themselves.
 - `asyncio.timeout`, not `wait_for`.
 - Nothing connects to the database before `Database.open()` (work waits, then raises
   `NotReady`); `install_file()` and `repair()` run only before it. Queue rows carry

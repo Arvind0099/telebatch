@@ -199,7 +199,7 @@ export const STAGE_LABEL = {queued: 'Queued', preparing: 'Preparing', downloadin
   retrying: 'Retrying', waiting: 'Waiting for upload', uploading: 'Uploading'};
 export function stageOf(j) {
   if (j.stage && STAGE_LABEL[j.stage]) return j.stage;
-  return {ready: 'waiting', downloading: 'downloading', uploading: 'uploading'}[j.state] || 'queued';
+  return {ready: 'waiting', downloading: 'downloading', processing: 'processing', uploading: 'uploading'}[j.state] || 'queued';
 }
 
 /* Shared links: on unless SHARE_LINKS=false; how long they live by default. */

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import re
 import secrets
 import time
@@ -16,13 +17,17 @@ from telebatch.bot import views
 from telebatch.bot.access import Level
 from telebatch.bot.router import button, command, help_text, keyboard, no_access, send_long, text_file
 from telebatch.core.batchfile import ParsedBatch, batch_name, parse_batch
+from telebatch.core.live import NOT_SAVED
 from telebatch.core.variables import SHARED, VarError, clean_hosts, clean_name
 from telebatch.db.store import StoreError
+from telebatch.postprocess import options, pdfmark
 from telebatch.storage import thumbs
 from telebatch.storage.telegram import flood_seconds
 from telebatch.utils import clock, proc
 from telebatch.utils.system import restart_text
 from telebatch.utils.text import clip, human_size, human_time
+
+LOG = logging.getLogger("telebatch.bot")
 
 PAGE = 8
 ITEMS_PAGE = 20
@@ -758,6 +763,83 @@ async def cookies(app, message, args) -> None:
         await message.reply_text("Please delete the cookie file from this chat yourself.")
     await message.reply_text("✅ Cookies saved. They are never shown, logged or put into a backup.\n\n"
                              + await jar.status_text())
+
+
+WATERMARK_WORDS = {"text": "pdf_mark_text", "style": "pdf_mark_style", "color": "pdf_mark_color",
+                   "colour": "pdf_mark_color", "strength": "pdf_mark_opacity", "opacity": "pdf_mark_opacity",
+                   "size": "pdf_mark_size"}
+
+
+@command("watermark", "Text on every page of downloaded PDFs", Level.OWNER,
+         "[on|off|text …|style …|color …|strength …|size …|reset]")
+async def watermark(app, message, args) -> None:
+    word, _, rest = args.partition(" ")
+    word = word.lower()
+    by = f"/watermark by {message.from_user.id}"
+    if word in ("on", "off"):
+        await _watermark_change(app, "pdf_mark_enabled", word, by)
+    elif word in WATERMARK_WORDS:
+        await _watermark_change(app, WATERMARK_WORDS[word], rest, by)  # "/watermark text" alone removes it
+    elif word == "reset":
+        await _watermark_save(app, options.reset_all, by)
+    elif word:
+        raise StoreError("Usage: <code>/watermark on</code>, <code>off</code>, <code>text Your text</code>, "
+                         "<code>style tiled</code>, <code>color red</code>, <code>strength 30</code>, "
+                         "<code>size 120</code> or <code>reset</code>.")
+    text, markup = await _watermark_card(app)
+    await message.reply_text(text, reply_markup=markup)
+
+
+@button("wm", Level.OWNER)
+async def watermark_button(app, query, args) -> None:
+    by = f"/watermark panel by {query.from_user.id}"
+    if args and args[0] in ("on", "off"):
+        await _watermark_change(app, "pdf_mark_enabled", args[0], by)
+    elif len(args) == 2 and args[0] in ("style", "color"):
+        await _watermark_change(app, WATERMARK_WORDS[args[0]], args[1], by)
+    await query.answer("Saved")
+    text, markup = await _watermark_card(app)
+    await query.message.edit_text(text, reply_markup=markup)
+
+
+async def _watermark_change(app, key: str, raw: str, by: str) -> None:
+    """One of the watermark's live settings (core/live.py: checked, stored,
+    applied), typed as people type it ("Tiled", "30%")."""
+    try:
+        checked = options.check(app.live, {key: raw})
+    except ValueError as e:  # a message for people: the text, a range, a choice
+        raise StoreError(escape(str(e))) from None
+    await _watermark_save(app, lambda live, by: options.apply(live, checked, by), by)
+
+
+async def _watermark_save(app, change, by: str) -> None:
+    """`change(live, by)`; a store that failed changed nothing (LiveSettings)."""
+    try:
+        await change(app.live, by)
+    except Exception:
+        LOG.exception("The watermark settings could not be saved")
+        raise StoreError(escape(NOT_SAVED)) from None
+
+
+async def _watermark_card(app):
+    o = options.current(app.settings)
+    on, text = o["pdf_mark_enabled"], o["pdf_mark_text"]
+    lines = [f"🖋 <b>PDF watermark: {'on' if on else 'off'}</b>", "",
+             f"✍️ Text: {escape(text) if text else '<i>none</i>'}",
+             f"🎨 Style <b>{escape(o['pdf_mark_style'])}</b>, colour <b>{escape(o['pdf_mark_color'])}</b>",
+             f"💧 Strength <b>{o['pdf_mark_opacity']}%</b>, size <b>{o['pdf_mark_size']}%</b>"]
+    if on and not text:
+        lines += ["", "⚠️ Nothing is written yet: the text is empty."]
+    if not pdfmark.available():
+        lines += ["", "⚠️ pikepdf is not installed, so PDFs are uploaded without a mark: "
+                      "<code>pip install -r requirements-pdf.txt</code>"]
+    lines += ["", "<code>/watermark text Your text</code> (Latin letters, at most 80), <code>style</code>, "
+                  "<code>color</code>, <code>strength 3-100</code>, <code>size 25-200</code>, <code>reset</code>.",
+              "PDFs downloaded from now on get it; files already in the library stay as they are."]
+    picks = [(("● " if s == o["pdf_mark_style"] else "") + s, f"wm:style:{s}") for s in pdfmark.STYLES]
+    colours = [(("● " if c == o["pdf_mark_color"] else "") + c, f"wm:color:{c}") for c in pdfmark.COLORS]
+    return "\n".join(lines), keyboard([[("🔴 Turn off" if on else "🟢 Turn on", f"wm:{'off' if on else 'on'}")],
+                                       picks[:3], picks[3:], colours])
 
 
 @command("backup", "Save the library to the backup channel now", Level.OWNER, "[force]")

@@ -56,6 +56,8 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | POST | `/api/share` | `kind`, `params`, `links`, `expires` (`1h`, `24h`, `7d`) | `id`, `title`, `live`, `text`, `expires_at`, `expires`, `local` |
 | GET | `/api/shares` | | `on`, `shares` (`id`, `kind`, `title`, `size`, `created_at`, `expires_at`) |
 | DELETE | `/api/shares/{id}` | | 404 when the link is not active |
+| GET | `/api/postprocess` | | `options` (the six `pdf_mark_*` live settings as `/api/settings` lists them: `key`, `label`, `kind`, `value`, `default` from the environment, `changed`, `lo`/`hi`, `choices`, …), `colors`, `pdf_ready` (pikepdf installed), `processors`, `process_slots` |
+| PUT | `/api/postprocess` | `{key: value, …}`; `null` puts a key back to its environment value | the same as GET. Everything is checked first: one bad value (400, with the reason) stores nothing; an unknown key is 404; 503 if the database did not answer |
 | GET | `/s/{token}` | no sign-in | a shared page |
 | GET | `/s/{token}.txt` | no sign-in, `?download=1` for a file | the same as plain text |
 
@@ -124,6 +126,10 @@ gives 503 and changes nothing. See [VARIABLES.md](VARIABLES.md).
 * each job has `stage`: `queued`, `preparing`, `downloading`, `processing`, `retrying`,
   `waiting` (for an upload slot) or `uploading`, and for uploads `part` of `parts`
   (0 = none).
+* each job has `state`: `queued`, `downloading`, `processing` (downloaded; being
+  post-processed, e.g. the PDF watermark, or waiting for it), `ready` or `uploading`.
+* `slots` has `heavy`, `light`, `process` (post-processing, both lanes together) and
+  `upload`, each with `busy`, `limit` and `waiting`.
 * `estimate` `{eta, rough, left}` is the same over everything running: the batches share
   the slots, so one pace counts for all of them.
 
@@ -280,7 +286,7 @@ stored.
  "force": false, "key": "Nightly sync", "state": "running", "total": 2, "settled": 1, "percent": 50.0,
  "counts": {"uploaded": 1, "existing": 0, "failed": 0, "cancelled": 0},
  "created": "2026-12-13T10:15:00Z", "finished": null, "created_at": 1797156900.0, "finished_at": null,
- "note": "", "active": {"downloading": 1, "ready": 0, "uploading": 0}, "eta_seconds": 40}
+ "note": "", "active": {"downloading": 1, "processing": 0, "ready": 0, "uploading": 0}, "eta_seconds": 40}
 ```
 
 Times come twice: ISO-8601 in UTC (`created`, `finished`) and Unix seconds

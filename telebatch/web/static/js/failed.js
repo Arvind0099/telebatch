@@ -2,7 +2,7 @@ import {columns, hbars, legend, segbar} from './charts.js';
 import {$, SHARING, TZ_LABEL, api, clearDialog, copyText, debounce, dtf, esc, fullTime, httpLink, icon, latest, setNumber, shareDialog, toast, when} from './core.js';
 
 const PAGE = 25;
-const STAGE_NAME = {download: 'Download', upload: 'Upload', resume: 'After a restart', '': 'Download'};
+const STAGE_NAME = {download: 'Download', process: 'Processing', upload: 'Upload', resume: 'After a restart', '': 'Download'};
 const dayLabel = start => dtf({day: 'numeric', month: 'short'}).format(new Date(start * 1000));
 const weekday = start => dtf({weekday: 'short', day: 'numeric', month: 'short'}).format(new Date(start * 1000));
 
@@ -51,7 +51,7 @@ export function mount(page) {
       {onpick: name => { st.q = name; el('q').value = name; st.offset = 0; load(); }, picked: st.q, empty: 'No failures recorded.'});
     hbars(el('reasons'), s.reasons.slice(0, 8).map(r => ({key: r.reason, label: r.reason, value: r.count, k: kindOf(r.kind).colour})),
       {onpick: reason => { st.reason = reason; st.offset = 0; load(); }, picked: st.reason, empty: 'No failures recorded.'});
-    hbars(el('stages'), Object.entries(s.stages).sort((a, b) => b[1] - a[1]).map(([k, v]) => ({key: k, label: STAGE_NAME[k] || k, value: v, stage: k === 'upload' ? 'uploading' : k === 'resume' ? 'retrying' : 'downloading'})),
+    hbars(el('stages'), Object.entries(s.stages).sort((a, b) => b[1] - a[1]).map(([k, v]) => ({key: k, label: STAGE_NAME[k] || k, value: v, stage: k === 'upload' ? 'uploading' : k === 'resume' ? 'retrying' : k === 'process' ? 'processing' : 'downloading'})),
       {empty: 'Nothing yet.'});
   }
 

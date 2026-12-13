@@ -29,6 +29,7 @@ from telebatch.db.sqlite import Database
 from telebatch.db.store import Store, StoreError, restore_library
 from telebatch.db.sync import SyncEngine
 from telebatch.log import LogSystem
+from telebatch.postprocess import Pipeline, options, pdfmark
 from telebatch.sources import Registry
 from telebatch.storage import thumbs
 from telebatch.storage.local import LocalStorage
@@ -84,6 +85,8 @@ class App:
         self.variables = Variables(self.store)
         self.variables.declare(self.sources.declared())
         masking.mask.add_redactor(self.variables.redact)
+        # From the plugin files the sources loaded: each runs once.
+        self.processors = Pipeline.discover(self.sources.plugin_modules, self.postprocess_options)
         self.client = None
         self.reporter = None
         self.storage = None
@@ -149,8 +152,9 @@ class App:
 
         self._http = make_session(self.settings.allow_private_urls)
         self.scheduler = Scheduler(self.settings, self.store, self.sources, self.storage, self._http, self.cookies_for,
-                                   variables=self.variables)
+                                   variables=self.variables, processors=self.processors)
         self.scheduler.on_hold.append(self.tell_hold)
+        self._check_watermark()
         await self.scheduler.start()
         self.apibatches = ApiBatches(self)
         self.scheduler.on_finished.append(self.apibatches.finished)
@@ -421,6 +425,16 @@ class App:
 
     def thumb_path(self, user_id: int) -> Path:
         return self.settings.data_dir / "thumbs" / f"{user_id}.jpg"
+
+    async def postprocess_options(self) -> dict:
+        """The post-processing settings now (live settings: the environment's
+        values unless /watermark, /control or the dashboard changed them)."""
+        return options.current(self.settings)
+
+    def _check_watermark(self) -> None:
+        if self.settings.pdf_mark_enabled and not pdfmark.available():
+            LOG.warning("The PDF watermark is on, but pikepdf is not installed: PDFs are uploaded without it. "
+                        "Install it with: pip install -r requirements-pdf.txt")
 
     async def cookies_for(self, work_dir: Path) -> cookies.CookieGrant | None:
         """A private copy for one job: yt-dlp writes its cookie file back,
