@@ -1,0 +1,23 @@
+# systemd unit for a server without Docker. See docs/DEPLOY.md.
+[Unit]
+Description=TeleBatch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=telebatch
+WorkingDirectory=/opt/telebatch
+EnvironmentFile=/opt/telebatch/.env
+Environment=MALLOC_ARENA_MAX=2 PYTHONUNBUFFERED=1
+ExecStart=/opt/telebatch/.venv/bin/python -m telebatch
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=40
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/telebatch/data
+
+[Install]
+WantedBy=multi-user.target

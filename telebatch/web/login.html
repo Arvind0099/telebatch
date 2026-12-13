@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Sign in · TeleBatch</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<script src="/static/js/theme.js?v={{v}}"></script>
+<link rel="stylesheet" href="/static/app.css?v={{v}}">
+</head>
+<body>
+<div class="aura" aria-hidden="true"><i></i><i></i><i></i></div>
+<main class="center">
+  <form class="tile feat login rise" id="login">
+    <span class="mark" aria-hidden="true"></span>
+    <h1>TeleBatch</h1>
+    <p class="sub">Sign in to the dashboard.</p>
+    <p class="err" id="error" role="alert" hidden></p>
+    <label class="label" for="user">Name</label>
+    <input class="field" id="user" name="user" autocomplete="username" required autofocus>
+    <label class="label" for="password">Password</label>
+    <input class="field" id="password" name="password" type="password" autocomplete="current-password" required>
+    <button class="btn pri">Sign in</button>
+    <noscript><p class="err">The dashboard needs JavaScript.</p></noscript>
+  </form>
+</main>
+<script type="module" src="/static/js/login.js?v={{v}}"></script>
+</body>
+</html>

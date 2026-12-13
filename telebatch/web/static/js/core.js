@@ -1,0 +1,153 @@
+/* Shared by every page. No framework, no CDN. */
+
+export const $ = (sel, root = document) => root.querySelector(sel);
+export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+export const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+export const httpLink = u => /^https?:\/\//i.test(u || '') ? u : '';
+export const debounce = (fn, ms = 250) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+export const size = n => {
+  n = Number(n) || 0;
+  for (const unit of ['B', 'KB', 'MB', 'GB']) { if (n < 1024) return `${unit === 'B' ? n : n.toFixed(1)} ${unit}`; n /= 1024; }
+  return `${n.toFixed(1)} TB`;
+};
+export const span = s => {
+  s = Math.round(Number(s) || 0);
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+};
+export const when = ts => ts ? new Date(ts * 1000).toLocaleString([], {day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'}) : '–';
+
+const PATHS = {
+  video: '<rect x="3" y="6" width="12" height="12" rx="2.5"/><path d="M15 10.5l6-3.5v10l-6-3.5"/>',
+  doc: '<path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4M9 13h6M9 17h4"/>',
+  upload: '<path d="M12 16V4M7 9l5-5 5 5M5 20h14"/>', queue: '<path d="M4 7h16M4 12h16M4 17h10"/>',
+  memory: '<rect x="5" y="5" width="14" height="14" rx="2.5"/><path d="M9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
+  library: '<path d="M4 5h4v15H4zM10 5h4v15h-4zM16.5 6l3-.8 3 14-3 .8z" transform="translate(-1.5 0)"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  check: '<circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/>',
+  db: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
+  alert: '<path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17.2v.3"/>', stop: '<circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', cloud: '<path d="M7 18a4 4 0 0 1-.5-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-4 3-6 6-6s6 2 6 6M16 5a3.5 3.5 0 0 1 0 6.5M18 14.5c2 .8 3 2.7 3 5.5"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 2-2s-.6-1.6-.6-2.6c0-1 .8-1.9 2-1.9H18a3 3 0 0 0 3-3c0-4.7-4-8.5-9-8.5z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="15" cy="7.5" r="1"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', copy: '<rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+};
+export const icon = name => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name] || ''}</svg>`;
+
+/* JSON in, JSON out. Errors carry the server's own message. */
+export async function api(url, {method = 'GET', body, signal} = {}) {
+  const res = await fetch(url, {
+    method, signal, credentials: 'same-origin',
+    headers: {'X-Requested-With': 'telebatch', ...(body ? {'Content-Type': 'application/json'} : {})},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401) { location.href = '/login'; throw new Error('Signed out'); }
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* not JSON */ }
+  if (!res.ok || !data || data.ok === false)
+    throw new Error((data && data.error) || (res.status === 503 ? 'The server is busy, try again.' : `Request failed (${res.status})`));
+  return data;
+}
+
+/* One list request at a time: a newer one cancels the one in flight. */
+export function latest(load) {
+  let control = null;
+  return async (...args) => {
+    if (control) control.abort();
+    const mine = control = new AbortController();
+    try { return await load(mine.signal, ...args); }
+    catch (e) { if (e.name !== 'AbortError') toast(e.message, 'bad'); return undefined; }
+    finally { if (control === mine) control = null; }
+  };
+}
+
+export function toast(text, kind = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = text;
+  const host = $('#toasts');
+  host.append(el);
+  try {  // re-opened, so it is the newest thing in the top layer (above dialogs)
+    if (host.matches(':popover-open')) host.hidePopover();
+    host.showPopover();
+  } catch (e) { /* no popover support */ }
+  setTimeout(() => el.remove(), kind === 'bad' ? 6000 : 3000);
+}
+
+/* ask({...}) → the text, true, or null when cancelled. */
+export function ask({title, text = '', label = '', value = '', type = 'text', confirm = 'OK', danger = false, input = false, html = ''}) {
+  const dlg = $('#dialog');
+  dlg.innerHTML = `<form method="dialog"><h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ''}${html}
+    ${input ? `<input class="field" name="v" type="${type}" value="${esc(value)}" placeholder="${esc(label)}" autocomplete="off">` : ''}
+    <div class="acts"><button class="btn" type="button" data-no>Cancel</button>
+    <button class="btn ${danger ? 'bad' : 'pri'}" value="yes">${esc(confirm)}</button></div></form>`;
+  return new Promise(resolve => {
+    $('[data-no]', dlg).onclick = () => dlg.close('no');
+    dlg.onclose = () => resolve(dlg.returnValue !== 'yes' ? null : html ? $('form', dlg) : input ? $('input', dlg).value : true);
+    dlg.returnValue = '';  // Escape keeps the old value: an earlier "yes" must not answer this one
+    dlg.showModal();
+    const field = $('input, textarea', dlg);
+    if (field) { field.focus(); if (field.select) field.select(); }
+  });
+}
+
+/* Copies, and says so on the button. Without HTTPS there is no clipboard
+   API; the helper textarea must then sit inside the open dialog, because
+   everything outside a modal is inert. */
+export async function copyText(text, btn) {
+  let done = false;
+  try { await navigator.clipboard.writeText(text); done = true; }
+  catch (e) {
+    const t = document.createElement('textarea');
+    t.value = text; t.readOnly = true; t.style.cssText = 'position:fixed;left:0;top:0;opacity:0';
+    ($('dialog[open]') || document.body).append(t);
+    t.focus(); t.select();
+    try { done = document.execCommand('copy'); } catch (err) { /* blocked */ }
+    t.remove();
+  }
+  if (btn && btn.isConnected) {
+    btn.dataset.html ??= btn.innerHTML;
+    btn.textContent = done ? (btn.classList.contains('ico') ? '✓' : 'Copied ✓') : 'Failed';
+    clearTimeout(btn._t);
+    btn._t = setTimeout(() => { btn.innerHTML = btn.dataset.html; }, 1500);
+  }
+  toast(done ? 'Copied' : 'The browser blocked copying. Select the text and press Ctrl+C.', done ? 'ok' : 'bad');
+}
+
+/* Numbers glide to their new value. */
+export function setNumber(el, to) {
+  if (!el) return;
+  to = Number(to) || 0;
+  const from = Number(el.dataset.v || 0);
+  el.dataset.v = to;
+  if (from === to || matchMedia('(prefers-reduced-motion:reduce)').matches || document.hidden) { el.textContent = to.toLocaleString(); return; }
+  const start = performance.now();
+  const step = now => {
+    if (Number(el.dataset.v) !== to) return;
+    const k = Math.min((now - start) / 450, 1), eased = 1 - Math.pow(1 - k, 3);
+    el.textContent = Math.round(from + (to - from) * eased).toLocaleString();
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+/* Keyed update: rows stay in place and only change, so nothing flickers. */
+export function syncList(box, items, key, create, update) {
+  const old = new Map([...box.children].map(el => [el.dataset.key, el]));
+  let prev = null;
+  for (const item of items) {
+    const k = String(key(item));
+    let el = old.get(k);
+    if (el) old.delete(k); else { el = create(item); el.dataset.key = k; }
+    update(el, item);
+    const want = prev ? prev.nextSibling : box.firstChild;
+    if (want !== el) box.insertBefore(el, want);
+    prev = el;
+  }
+  old.forEach(el => el.remove());
+}
+
+export const stat = (label, id, ic, style = '') => `<div class="tile w1 h1 stat rise"><div class="top"><span class="label">${label}</span><span class="gl">${icon(ic)}</span></div><div class="big" id="${id}" style="${style}">–</div></div>`;

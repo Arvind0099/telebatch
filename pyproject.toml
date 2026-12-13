@@ -1,0 +1,40 @@
+[project]
+name = "telebatch"
+description = "A batch file of links in, a tidy Telegram library out."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dynamic = ["version", "dependencies"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["telebatch", "telebatch.bot", "telebatch.core", "telebatch.db", "telebatch.sources", "telebatch.storage", "telebatch.utils", "telebatch.web"]
+
+[tool.setuptools.package-data]
+"telebatch.web" = ["*.html", "static/*", "static/js/*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "telebatch.__version__" }
+dependencies = { file = ["requirements.txt"] }
+
+[project.scripts]
+telebatch = "telebatch.__main__:cli"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+faulthandler_timeout = 90
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S110"]
+ignore = ["B904", "E501", "ASYNC240", "S110", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]

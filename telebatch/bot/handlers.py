@@ -1,0 +1,536 @@
+"""All commands and buttons."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import secrets
+import time
+from dataclasses import dataclass
+from html import escape
+from io import BytesIO
+from pathlib import Path
+
+from telebatch.bot import views
+from telebatch.bot.access import Level
+from telebatch.bot.router import button, command, help_text, keyboard, no_access
+from telebatch.core.batchfile import ParsedBatch, batch_name, parse_batch
+from telebatch.db.store import StoreError
+from telebatch.storage.telegram import flood_seconds
+from telebatch.utils import proc
+from telebatch.utils.text import clip, human_size, human_time
+
+PAGE = 8
+ITEMS_PAGE = 20
+
+
+# ── a batch arrives ─────────────────────────────────────────────────
+@dataclass
+class Pending:
+    user_id: int
+    name: str
+    parsed: ParsedBatch
+    quality: str
+    force: bool
+
+
+async def on_document(app, message) -> None:
+    user_id = message.from_user.id
+    if await app.access.level(user_id) < Level.USER:
+        await message.reply_text(no_access(user_id))
+        return
+    document = message.document
+    name = document.file_name or ""
+    if not name.lower().endswith((".txt", ".json")):
+        await message.reply_text("Send a <b>.txt</b> or <b>.json</b> batch file.")
+        return
+    limit = app.settings.max_batch_file_mb
+    if (document.file_size or 0) > limit * 1024 * 1024:
+        await message.reply_text(f"The file is too big (limit {limit} MB).")
+        return
+    data = await message.download(in_memory=True)
+    raw = bytes(data.getbuffer())
+    parsed = await asyncio.to_thread(parse_batch, raw, name, app.settings.max_batch_items)
+    await _offer(app, message, message.caption or batch_name(name), parsed)
+
+
+async def on_links(app, message) -> None:
+    """A text message with links in it."""
+    user_id = message.from_user.id
+    if await app.access.level(user_id) < Level.USER:
+        await message.reply_text(no_access(user_id))
+        return
+    parsed = parse_batch(message.text or "", limit=app.settings.max_batch_items)
+    parsed.problems.clear()  # chat text around the links is not an error
+    if not parsed.items:
+        await message.reply_text(help_text(await app.access.level(user_id)))
+        return
+    await _offer(app, message, time.strftime("Links %Y-%m-%d"), parsed)
+
+
+async def _offer(app, message, name: str, parsed: ParsedBatch) -> None:
+    if not parsed.items:
+        text = "\n".join(f"• {escape(p)}" for p in parsed.problems[:8])
+        await message.reply_text(f"⚠️ No links found in that file.\n\n{text}")
+        return
+    options = await app.user_options(message.from_user.id)
+    pending = Pending(message.from_user.id, batch_name(name), parsed, options["quality"], options["force"])
+    token = secrets.token_hex(6)
+    app.pending.put(token, pending)
+    await message.reply_text(views.preview(pending.name, parsed, pending.quality, pending.force),
+                             reply_markup=_offer_buttons(token, pending))
+
+
+def _offer_buttons(token: str, pending: Pending):
+    picks = [(("● " if q == pending.quality else "") + views.quality_label(q), f"new:{token}:{q}")
+             for q in views.QUALITIES]
+    return keyboard([picks[:3], picks[3:], [("🚀 Start", f"new:{token}:go"), ("✖️ Discard", f"new:{token}:no")]])
+
+
+@button("new")
+async def new_button(app, query, args) -> None:
+    token, action = args[0], args[1]
+    pending = app.pending.get(token)
+    if not pending or pending.user_id != query.from_user.id:
+        await query.answer("This offer has expired. Send the file again.", show_alert=True)
+        return
+    if action == "no":
+        app.pending.pop(token)
+        await query.message.edit_text("Discarded.")
+    elif action == "go":
+        app.pending.pop(token)  # a double tap finds nothing
+        await query.answer("Starting…")
+        await app.save_user_options(pending.user_id, quality=pending.quality)
+        run = await app.scheduler.submit(pending.user_id, pending.name, pending.parsed.items,
+                                         pending.quality, pending.force)
+        await query.message.edit_text(f"🚀 <b>{escape(pending.name)}</b>\n\n{run.total} file(s) queued…")
+        await app.reporter.attach(run, query.message)
+    elif action in views.QUALITIES:
+        pending.quality = action
+        await query.message.edit_text(views.preview(pending.name, pending.parsed, pending.quality, pending.force),
+                                      reply_markup=_offer_buttons(token, pending))
+        await query.answer()
+
+
+# ── everyday ────────────────────────────────────────────────────────
+@command("start", "Start", Level.NOBODY)
+async def start(app, message, args) -> None:
+    level = await app.access.level(message.from_user.id)
+    if level is Level.NOBODY:
+        await message.reply_text(no_access(message.from_user.id))
+        return
+    buttons = [[("📊 Dashboard", app.settings.public_url)]] if app.settings.public_url else []
+    await message.reply_text(f"👋 Hi <b>{escape(message.from_user.first_name or '')}</b>!\n\n{help_text(level)}",
+                             reply_markup=keyboard(buttons) if buttons else None)
+
+
+@command("help", "What I can do", Level.USER)
+async def help_command(app, message, args) -> None:
+    await message.reply_text(help_text(await app.access.level(message.from_user.id)))
+
+
+@command("status", "What is running", Level.USER)
+async def status(app, message, args) -> None:
+    text, markup = await _status(app, message.from_user.id)
+    await message.reply_text(text, reply_markup=markup)
+
+
+async def _status(app, user_id: int):
+    sudo = await app.access.level(user_id) >= Level.SUDO
+    runs = list(app.scheduler.runs.values()) if sudo else app.scheduler.runs_of(user_id)
+    system = await app.system()
+    memory = f"🧠 {system['memory_mb']} MB" + (f" of {system['memory_limit_mb']}" if system["memory_limit_mb"] else "")
+    line = f"{memory}   💾 {system['disk_free_gb']} GB free   ⏱ {human_time(system['uptime'])}"
+    return (views.overview(runs, app.scheduler.slots(), line, await app.access.users() if sudo else None),
+            keyboard([[("🔄 Refresh", "status:")]]))
+
+
+@button("status")
+async def status_button(app, query, args) -> None:
+    text, markup = await _status(app, query.from_user.id)
+    await query.answer()
+    await query.message.edit_text(text, reply_markup=markup)
+
+
+@command("cancel", "Stop your batches, or one file by its number", Level.USER, "[number]")
+async def cancel(app, message, args) -> None:
+    user_id = message.from_user.id
+    runs = app.scheduler.runs_of(user_id)
+    if not runs:
+        await message.reply_text("Nothing of yours is running.")
+        return
+    if args.isdigit():
+        jobs = [j for run in runs for j in run.jobs.values() if j.position == int(args)]
+        done = [await app.scheduler.cancel_job(j.id) for j in jobs]
+        await message.reply_text(f"🛑 File {args} cancelled." if any(done) else f"File {args} is not in your queue.")
+        return
+    if len(runs) == 1:
+        count = await app.scheduler.cancel_run(runs[0].id)
+        await message.reply_text(f"🛑 Cancelled, {count} file(s) stopped.")
+        return
+    rows = [[(f"🛑 {clip(r.name, 40)}", f"cancel:{r.id}")] for r in runs[:10]]
+    await message.reply_text("Which one?", reply_markup=keyboard([*rows, [("🛑 All of them", "cancel:all")]]))
+
+
+@button("cancel")
+async def cancel_button(app, query, args) -> None:
+    user_id = query.from_user.id
+    if args[0] == "all":
+        count = await app.scheduler.cancel_user(user_id)
+        await query.answer(f"{count} file(s) stopped")
+        await query.message.edit_text(f"🛑 {count} file(s) stopped.")
+        return
+    run = app.scheduler.runs.get(args[0])
+    if not run:
+        await query.answer("That batch is over already.", show_alert=True)
+        return
+    if run.user_id != user_id and await app.access.level(user_id) < Level.SUDO:
+        await query.answer("That is not your batch.", show_alert=True)
+        return
+    if len(args) < 2:  # one tap must not throw away hours of work
+        await query.answer()
+        await query.message.edit_reply_markup(keyboard([[("Yes, stop it", f"cancel:{run.id}:yes"),
+                                                         ("No", f"keep:{run.id}")]]))
+        return
+    await query.answer("Stopping…")
+    await app.scheduler.cancel_run(run.id)
+
+
+@button("keep")
+async def keep_button(app, query, args) -> None:
+    await query.answer("It goes on")
+    await query.message.edit_reply_markup(keyboard([[("🛑 Cancel", f"cancel:{args[0]}")]]))
+
+
+@command("retry", "Try your failed files again", Level.USER)
+async def retry(app, message, args) -> None:
+    runs = await app.scheduler.retry(user_id=message.from_user.id)
+    if not runs:
+        await message.reply_text("✅ Nothing failed, nothing to retry.")
+    for run in runs:
+        await app.reporter.announce(run, f"🔁 Retrying {run.total} file(s) of <b>{escape(run.name)}</b>…")
+
+
+@button("retry")
+async def retry_button(app, query, args) -> None:
+    runs = await app.scheduler.retry(user_id=query.from_user.id)
+    await query.answer("Queued" if runs else "Nothing to retry", show_alert=not runs)
+    for run in runs:
+        await app.reporter.announce(run, f"🔁 Retrying {run.total} file(s) of <b>{escape(run.name)}</b>…")
+
+
+@command("resume", "Continue what was interrupted", Level.SUDO)
+async def resume(app, message, args) -> None:
+    count = await app.resume()
+    await message.reply_text(f"▶️ {count} batch(es) resumed." if count else "Nothing to resume.")
+
+
+# ── the library ─────────────────────────────────────────────────────
+@command("files", "Browse the library", Level.USER, "[name]")
+async def files(app, message, args) -> None:
+    app.last_query.put(message.from_user.id, args)
+    text, markup = await _batches(app, args, 0)
+    await message.reply_text(text, reply_markup=markup)
+
+
+async def _batches(app, query: str, page: int):
+    rows, total = await app.store.batches_page(query, page * PAGE, PAGE, "name" if query else "new")
+    if not rows:
+        return ("📂 The library is empty." if not query else "📂 No batch with that name."), None
+    buttons = [[(f"{'🔒 ' if r['locked'] else ''}{clip(r['name'], 42)} · {r['items']}", f"batch:{r['id']}:0")] for r in rows]
+    nav = [("◀️", f"lib:{page - 1}")] if page else []
+    if (page + 1) * PAGE < total:
+        nav.append(("▶️", f"lib:{page + 1}"))
+    return f"📂 <b>Library</b> — {total} batch(es), page {page + 1} of {-(-total // PAGE)}", keyboard([*buttons, nav])
+
+
+@button("lib")
+async def library_button(app, query, args) -> None:
+    await query.answer()
+    text, markup = await _batches(app, app.last_query.get(query.from_user.id, ""), int(args[0]))
+    await query.message.edit_text(text, reply_markup=markup)
+
+
+@button("batch")
+async def batch_button(app, query, args) -> None:
+    batch_id, offset = args[0], int(args[1])
+    batch = await app.store.batch(batch_id)
+    if not batch:
+        await query.answer("That batch no longer exists.", show_alert=True)
+        return
+    await query.answer()
+    rows, total = await app.store.items_page(batch_id, "", offset, ITEMS_PAGE)
+    lines = [f"📦 <b>{escape(clip(batch['name'], 100))}</b>", f"{total} file(s)", ""]
+    lines += [f"{r['position']}. {escape(clip(r['title'], 60))}  <i>{human_size(r['size'])}</i>" for r in rows]
+    nav = [("◀️", f"batch:{batch_id}:{max(0, offset - ITEMS_PAGE)}")] if offset else []
+    if offset + ITEMS_PAGE < total:
+        nav.append(("▶️", f"batch:{batch_id}:{offset + ITEMS_PAGE}"))
+    await query.message.edit_text("\n".join(lines), reply_markup=keyboard([
+        [("📨 Send these", f"send:{batch_id}:{offset}:{ITEMS_PAGE}"), ("📨 Send all from here", f"send:{batch_id}:{offset}:0")],
+        nav, [("📂 Library", "lib:0")]]))
+
+
+@button("send")
+async def send_button(app, query, args) -> None:
+    batch_id, offset, count = args[0], int(args[1]), int(args[2])
+    user_id = query.from_user.id
+    if user_id in app.deliveries and not app.deliveries[user_id].done():
+        await query.answer("Something is being sent to you already. /stop ends it.", show_alert=True)
+        return
+    await query.answer("Sending…")
+    app.deliveries[user_id] = asyncio.create_task(_deliver(app, user_id, batch_id, offset, count))
+
+
+@command("stop", "Stop sending you files", Level.USER)
+async def stop(app, message, args) -> None:
+    task = app.deliveries.pop(message.from_user.id, None)
+    running = task is not None and not task.done()
+    if running:
+        task.cancel()
+    await message.reply_text("⏹ Stopped." if running else "Nothing is being sent.")
+
+
+async def _deliver(app, user_id: int, batch_id: str, offset: int, count: int) -> None:
+    sent = missing = 0
+    last = offset + count if count else 10**9
+    while offset < last:
+        rows, total = await app.store.items_page(batch_id, "", offset, min(50, last - offset))
+        if not rows:
+            break
+        for row in rows:
+            if await send_file(app, user_id, row["parts"]):
+                sent += 1
+            else:
+                missing += 1
+        offset += len(rows)
+    note = f"\n⚠️ {missing} could not be sent (removed from the storage channel?)." if missing else ""
+    await app.client.send_message(user_id, f"✅ {sent} file(s) sent.{note}")
+
+
+async def send_file(app, user_id: int, parts: list[dict]) -> bool:
+    for part in parts:
+        for _ in range(4):
+            try:
+                await app.client.copy_message(user_id, part["chat_id"], part["message_id"])
+                await asyncio.sleep(1.1)  # about what Telegram allows per chat
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if wait := flood_seconds(e):
+                    await asyncio.sleep(wait + 1)
+                    continue
+                return False
+        else:
+            return False
+    return bool(parts)
+
+
+@command("search", "Find files by title", Level.USER, "words")
+async def search(app, message, args) -> None:
+    if not args:
+        await message.reply_text("Usage: <code>/search some words</code>")
+        return
+    rows = await app.store.search(args, 10)
+    if not rows:
+        await message.reply_text("Nothing found.")
+        return
+    lines = [f"🔎 <b>{escape(clip(args, 60))}</b>", ""]
+    lines += [f"<b>{n}.</b> {escape(clip(r['title'], 70))}\n      <i>{escape(clip(r['batch_name'], 60))}</i>"
+              for n, r in enumerate(rows, 1)]
+    picks = [(str(n), f"get:{r['file_id']}") for n, r in enumerate(rows, 1)]
+    await message.reply_text("\n".join(lines), reply_markup=keyboard([picks[:5], picks[5:]]))
+
+
+@button("get")
+async def get_button(app, query, args) -> None:
+    row = await app.store.file(args[0])
+    await query.answer("Sending…" if row else "That file is gone.", show_alert=not row)
+    if row and not await send_file(app, query.from_user.id, row["parts"]):
+        await app.client.send_message(query.from_user.id, "⚠️ The file could not be sent.")
+
+
+# ── settings ────────────────────────────────────────────────────────
+@command("settings", "Quality, caption, thumbnail", Level.USER)
+async def settings(app, message, args) -> None:
+    text, markup = await _settings(app, message.from_user.id)
+    await message.reply_text(text, reply_markup=markup)
+
+
+async def _settings(app, user_id: int):
+    o = await app.user_options(user_id)
+    text = (f"⚙️ <b>Your settings</b>\n\n🎞 Quality: <b>{views.quality_label(o['quality'])}</b>\n"
+            f"🔁 Download known files again: <b>{'yes' if o['force'] else 'no'}</b>\n"
+            f"✍️ Caption: {escape(o['caption']) if o['caption'] else '<i>none</i>'}\n"
+            f"🖼 Thumbnail: {'set' if o['thumb'] else '<i>from the video</i>'}\n\n"
+            "<code>/caption text</code> adds a line to every upload, <code>/caption</code> alone removes it.\n"
+            "Send a photo with <code>/thumb</code> as its caption to use it as thumbnail, <code>/thumb</code> alone removes it.")
+    picks = [(("● " if q == o["quality"] else "") + views.quality_label(q), f"set:quality:{q}") for q in views.QUALITIES]
+    return text, keyboard([picks[:3], picks[3:], [(f"🔁 Download again: {'on' if o['force'] else 'off'}", "set:force")]])
+
+
+@button("set")
+async def set_button(app, query, args) -> None:
+    user_id = query.from_user.id
+    if args[0] == "quality" and len(args) > 1 and args[1] in views.QUALITIES:
+        await app.save_user_options(user_id, quality=args[1])
+    elif args[0] == "force":
+        await app.save_user_options(user_id, force=not (await app.user_options(user_id))["force"])
+    await query.answer("Saved")
+    text, markup = await _settings(app, user_id)
+    await query.message.edit_text(text, reply_markup=markup)
+
+
+@command("caption", "Set or remove your caption line", Level.USER, "[text]")
+async def caption(app, message, args) -> None:
+    await app.save_user_options(message.from_user.id, caption=args[:250])
+    await message.reply_text("✍️ Saved." if args else "✍️ Removed.")
+
+
+@command("thumb", "Set or remove your thumbnail", Level.USER)
+async def thumb(app, message, args) -> None:
+    user_id = message.from_user.id
+    source = message if message.photo else message.reply_to_message
+    if not source or not source.photo:
+        await app.store.unset(f"thumb:{user_id}")
+        await asyncio.to_thread(app.thumb_path(user_id).unlink, True)
+        await message.reply_text("🖼 Thumbnail removed.")
+        return
+    folder = app.settings.data_dir / "thumbs"
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+    raw = Path(await source.download(file_name=str((folder / f"{user_id}.raw").resolve())))
+    target = app.thumb_path(user_id)
+    result = await proc.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(raw), "-vf",
+                             "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", "4", "-y", str(target)], timeout=30)
+    await asyncio.to_thread(raw.unlink, True)
+    if not result.ok:
+        raise StoreError("That picture could not be read.")
+    data = await asyncio.to_thread(target.read_bytes)
+    await app.store.set(f"thumb:{user_id}", base64.b64encode(data).decode())
+    await message.reply_text("🖼 Thumbnail saved.")
+
+
+# ── administration ──────────────────────────────────────────────────
+@command("stats", "Server, library and sync", Level.SUDO)
+async def stats(app, message, args) -> None:
+    system, totals, sync = await asyncio.gather(app.system(), app.store.totals(), app.sync.status())
+    cache = app.store.cache_stats()
+    lines = [f"🧠 Memory: {system['memory_mb']} MB" + (f" of {system['memory_limit_mb']} MB" if system["memory_limit_mb"] else ""),
+             f"💾 Disk: {system['disk_free_gb']} GB free", f"⚙️ CPU: {system['cpu']:.0f}%",
+             f"⏱ Up: {human_time(system['uptime'])}", "",
+             f"📦 {totals['batches']:,} batches, {totals['items']:,} files",
+             f"⚡ Memory cache: {cache['size']:,} entries, {cache['hit_rate']}% hits",
+             f"🗃 Database: {human_size(system['db_size'])}", ""]
+    if not sync["enabled"]:
+        lines.append("☁️ MongoDB: not used")
+    else:
+        lines.append(f"☁️ MongoDB: {'⚠️ ' + escape(sync['error']) if sync['error'] else 'in step'}, {sync['pending']} change(s) to send")
+    await message.reply_text("\n".join(lines))
+
+
+@command("users", "Who has access", Level.SUDO)
+async def users(app, message, args) -> None:
+    found = await app.access.users()
+    lines = [f"<code>{uid}</code> {escape(note)}" for uid, note in found.items()]
+    await message.reply_text("👥 <b>Users</b>\n\n" + ("\n".join(lines[:80]) or "Only owners and sudo users."))
+
+
+@command("allow", "Give somebody access", Level.SUDO, "id [name]")
+async def allow(app, message, args) -> None:
+    user_id, note = _who(message, args)
+    await app.access.allow(user_id, note)
+    await message.reply_text(f"✅ <code>{user_id}</code> may use the bot.")
+
+
+@command("deny", "Take access away", Level.SUDO, "id")
+async def deny(app, message, args) -> None:
+    user_id, _ = _who(message, args)
+    removed = await app.access.deny(user_id)
+    stopped = await app.scheduler.cancel_user(user_id) if removed else 0
+    await message.reply_text(f"🚫 Removed, {stopped} file(s) stopped." if removed else "That id has no access anyway.")
+
+
+def _who(message, args: str) -> tuple[int, str]:
+    if args:
+        first, _, note = args.partition(" ")
+        if not first.lstrip("-").isdigit():
+            raise StoreError("Give the numeric id, for example /allow 123456789 Anna")
+        return int(first), note.strip()
+    reply = message.reply_to_message
+    if reply and reply.from_user:
+        return reply.from_user.id, reply.from_user.first_name or ""
+    raise StoreError("Give an id, or reply to one of that person's messages.")
+
+
+# ── owner ───────────────────────────────────────────────────────────
+@command("cookies", "Sign-in cookies for yt-dlp (reply to cookies.txt)", Level.OWNER, "[clear]")
+async def cookies(app, message, args) -> None:
+    if args == "clear":
+        await app.store.unset("secret:cookies")
+        await message.reply_text("🍪 Removed.")
+        return
+    source = message if message.document else message.reply_to_message
+    if not source or not source.document:
+        state = "set" if await app.store.get("secret:cookies") else "not set"
+        await message.reply_text(f"🍪 Cookies are <b>{state}</b>.\n\nReply to a Netscape <code>cookies.txt</code> with "
+                                 "/cookies to set them, <code>/cookies clear</code> removes them.")
+        return
+    if (source.document.file_size or 0) > 1024 * 1024:
+        raise StoreError("That file is too big to be a cookie file.")
+    data = await source.download(in_memory=True)
+    text = bytes(data.getbuffer()).decode("utf-8", "replace").replace("\r\n", "\n")
+    rows = [line for line in text.splitlines() if line.strip() and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
+    if not rows or any(len(line.split("\t")) != 7 for line in rows):
+        raise StoreError("That is not a Netscape cookies.txt file.")
+    await app.store.set("secret:cookies", "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
+    await message.reply_text(f"🍪 {len(rows)} cookie(s) saved. They are never shown, logged or put into a backup.")
+    try:
+        await source.delete()  # the file holds a live session
+    except Exception:
+        await message.reply_text("Please delete the cookie file from this chat yourself.")
+
+
+@command("backup", "Save the library to the backup channel now", Level.OWNER)
+async def backup(app, message, args) -> None:
+    note = await message.reply_text("⏳ Making a backup…")
+    link, size = await app.backup()
+    await note.edit_text(f"✅ Backup stored ({human_size(size)}).\n{link}")
+
+
+@command("restore", "Merge a backup (reply to it); only adds, never removes", Level.OWNER)
+async def restore(app, message, args) -> None:
+    source = message if message.document else message.reply_to_message
+    if not source or not source.document:
+        await message.reply_text("Reply to a backup file with /restore. It only <b>adds</b> what is missing here.")
+        return
+    note = await message.reply_text("⏳ Reading the backup…")
+    path = Path(await source.download(file_name=str((app.settings.data_dir / "incoming.db.gz").resolve())))
+    try:
+        counts = await app.store.merge_backup(path)
+    finally:
+        await asyncio.to_thread(path.unlink, True)
+    await note.edit_text("✅ <b>Merged.</b> Nothing was removed.\n\n" +
+                         "\n".join(f"{table}: +{n:,}" for table, n in counts.items()))
+
+
+@command("log", "The log file", Level.OWNER)
+async def log(app, message, args) -> None:
+    def read() -> bytes:
+        with open(app.logs.path, "rb") as f:
+            f.seek(max(0, app.logs.path.stat().st_size - 2 * 1024 * 1024))
+            return f.read()
+    document = BytesIO(await asyncio.to_thread(read) or b"(empty)")
+    document.name = "telebatch.log"
+    await message.reply_document(document)
+
+
+@command("restart", "Restart; running batches continue afterwards", Level.OWNER)
+async def restart(app, message, args) -> None:
+    await message.reply_text("♻️ Restarting…")
+    app.request_stop(restart=True)
+
+
+@command("ping", "Is the bot alive?", Level.USER)
+async def ping(app, message, args) -> None:
+    started = time.perf_counter()
+    note = await message.reply_text("🏓")
+    await note.edit_text(f"🏓 {(time.perf_counter() - started) * 1000:.0f} ms")

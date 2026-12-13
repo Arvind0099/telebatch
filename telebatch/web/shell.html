@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>TeleBatch</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<script src="/static/js/theme.js?v={{v}}"></script>
+<link rel="stylesheet" href="/static/app.css?v={{v}}">
+</head>
+<body>
+<div class="aura" aria-hidden="true"><i></i><i></i><i></i></div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <linearGradient id="ringGradient" x1="0" y1="0" x2="1" y2="1"><stop offset="0" class="stop1"/><stop offset="1" class="stop2"/></linearGradient>
+  <linearGradient id="areaGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="stop2 soft"/><stop offset="1" class="stop2 none"/></linearGradient>
+</defs></svg>
+<a class="skip" href="#page">Skip to content</a>
+<header class="nav">
+  <a class="brand" href="/queue"><span class="mark" aria-hidden="true"></span><span>TeleBatch</span></a>
+  <nav class="tabs" aria-label="Sections">
+    <a href="/queue">Queue</a><a href="/library">Library</a><a href="/failed">Failed</a>
+    <a href="/history">History</a><a href="/logs">Logs</a><a href="/system">System</a>
+  </nav>
+  <span class="sp"></span>
+  <button class="btn sm search" id="paletteButton" aria-label="Search"><span>Search</span><kbd>Ctrl K</kbd></button>
+  <div class="popwrap">
+    <button class="btn sm ico" id="themeButton" aria-haspopup="true" aria-expanded="false" aria-label="Theme" title="Theme"></button>
+    <div class="pop" id="themePop" hidden>
+      <div class="label">Appearance</div>
+      <div class="seg3" id="modes"><button data-mode="auto">Auto</button><button data-mode="dark">Dark</button><button data-mode="light">Light</button></div>
+      <div class="label">Colour</div>
+      <div class="swatches" id="accents"></div>
+    </div>
+  </div>
+  <button class="btn sm" id="logout">Log out</button>
+</header>
+<main id="page" tabindex="-1"><div class="empty">Loading…</div></main>
+<div id="toasts" popover="manual" role="status" aria-live="polite"></div>
+<dialog id="dialog"></dialog>
+<dialog id="palette" aria-label="Search">
+  <input class="field" id="paletteInput" type="search" placeholder="Search files and batches, or go to a page…" autocomplete="off" aria-label="Search">
+  <div id="paletteList" role="listbox"></div>
+</dialog>
+<noscript><div class="empty"><b>The dashboard needs JavaScript.</b></div></noscript>
+<script type="module" src="/static/js/main.js?v={{v}}"></script>
+</body>
+</html>

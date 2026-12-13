@@ -1,0 +1,251 @@
+"""Downloads against a real HTTP server on this machine."""
+import asyncio
+import shutil
+import subprocess
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from aiohttp import web
+
+from telebatch.core.errors import JobError, PermanentError, UnsupportedURL
+from telebatch.core.models import Job, Lane, Outcome
+from telebatch.core.scheduler import Scheduler
+from telebatch.sources import FetchContext, Registry
+from telebatch.sources.base import canonical_url
+from telebatch.sources.direct import DirectSource
+from telebatch.sources.ytdlp import YtDlpSource, format_selector, youtube_id
+from telebatch.storage import media
+from telebatch.storage.local import LocalStorage
+from telebatch.utils import proc
+from telebatch.utils.net import BlockedURL, check_host, check_url, make_session
+from tests.helpers import SETTINGS, CoreTest, links
+
+FFMPEG = shutil.which("ffmpeg")
+BODY = bytes(range(256)) * 8000  # ~2 MB
+
+
+class SourceTest(CoreTest):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.hits: list[str] = []
+        self.ranges: list[str] = []
+        app = web.Application()
+        app.router.add_get("/{name:.*}", self.serve)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0, shutdown_timeout=0.1)
+        await site.start()
+        self.base = f"http://127.0.0.1:{self.runner.addresses[0][1]}"
+        self.http = make_session(allow_private=True)
+        self.files = self.folder / "served"
+        self.files.mkdir()
+
+    async def asyncTearDown(self):
+        await self.http.close()
+        await self.runner.cleanup()
+
+    async def serve(self, request: web.Request):
+        name = request.match_info["name"]
+        self.hits.append(name)
+        self.ranges.append(request.headers.get("Range", ""))
+        if (self.files / name).is_file():
+            return web.FileResponse(self.files / name)
+        if name == "gone.pdf":
+            return web.Response(status=404)
+        if name == "page":
+            return web.Response(text="<html>hi</html>", content_type="text/html")
+        if name == "named":
+            return web.Response(body=b"x" * 10, content_type="application/octet-stream",
+                                headers={"Content-Disposition": "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.epub"})
+        if name == "hop":
+            raise web.HTTPFound("/notes.pdf")
+        if name == "loop":
+            raise web.HTTPFound("/loop")
+        if name == "evil":
+            raise web.HTTPFound("http://169.254.169.254/latest/meta-data")
+        if name == "empty.pdf":
+            return web.Response(body=b"")
+        if name == "broken.pdf":  # drops the connection, honours Range
+            start = int(request.headers.get("Range", "bytes=0-").removeprefix("bytes=").rstrip("-"))
+            stop = min(start + 600_000, len(BODY))
+            response = web.StreamResponse(status=206 if start else 200, headers={"ETag": '"v1"'})
+            response.content_length = len(BODY) - start
+            await response.prepare(request)
+            await response.write(BODY[start:stop])
+            if stop < len(BODY):
+                request.transport.close()
+            return response
+        return web.Response(body=BODY, content_type="application/pdf")
+
+    def context(self, url: str, quality="720", **changes) -> FetchContext:
+        work = self.folder / "work"
+        work.mkdir(exist_ok=True)
+        job = Job(1, "b", "B", 1, "Chapter 1: Intro / basics", url, "f", quality, Lane.LIGHT)
+        return FetchContext(job, work, replace(SETTINGS, data_dir=self.folder, **changes), self.http)
+
+    # ── direct ──────────────────────────────────────────────────────
+    async def test_direct_download(self):
+        ctx = self.context(f"{self.base}/notes.pdf?token=1")
+        got = await DirectSource().fetch(ctx)
+        self.assertEqual(got.path.read_bytes(), BODY)
+        self.assertEqual((got.path.name, got.kind), ("Chapter 1 Intro basics.pdf", "document"))
+        self.assertEqual(ctx.progress.percent, 100)
+
+    async def test_broken_connection_is_resumed(self):
+        got = await DirectSource().fetch(self.context(f"{self.base}/broken.pdf"))
+        self.assertEqual(got.path.read_bytes(), BODY)
+        self.assertEqual(len(self.hits), 4)
+        self.assertRegex(self.ranges[1], r"^bytes=[1-9]\d+-$")
+
+    async def test_redirects_names_and_errors(self):
+        self.assertEqual((await DirectSource().fetch(self.context(f"{self.base}/hop"))).path.suffix, ".pdf")
+        self.assertEqual((await DirectSource().fetch(self.context(f"{self.base}/named"))).path.suffix, ".epub")
+        for path, text in (("gone.pdf", "404"), ("page", "web page"), ("loop", "redirects")):
+            with self.assertRaisesRegex(PermanentError, text):
+                await DirectSource().fetch(self.context(f"{self.base}/{path}"))
+        with self.assertRaisesRegex(JobError, "empty"):
+            await DirectSource().fetch(self.context(f"{self.base}/empty.pdf"))
+
+    async def test_size_limit(self):
+        with self.assertRaisesRegex(PermanentError, "limit of 1 MB"):
+            await DirectSource().fetch(self.context(f"{self.base}/notes.pdf", max_file_mb=1))
+
+    async def test_private_networks_are_refused(self):
+        for url in ("http://127.0.0.1/x.pdf", "http://localhost/x.pdf", "http://10.0.0.5/x", "http://[::1]/x",
+                    "http://169.254.169.254/", "http://0.0.0.0/", "http://[::ffff:127.0.0.1]/", "ftp://a/b",
+                    "file:///etc/passwd", "http://", "http://db.internal/x"):
+            with self.assertRaises(BlockedURL, msg=url):
+                check_url(url)
+        check_url("https://example.com/x")
+        with self.assertRaises(PermanentError):
+            await DirectSource().fetch(self.context(f"{self.base}/notes.pdf", allow_private_urls=False))
+        with self.assertRaises(BlockedURL):
+            await check_host("http://localhost.localdomain.localhost/x")
+
+    async def test_names_that_resolve_to_private_addresses_are_refused(self):
+        from telebatch.utils import net
+        session = make_session(allow_private=False)
+        resolver = session.connector._resolver
+
+        async def fake(host, port=0, family=0):
+            return [{"hostname": host, "host": "127.0.0.1", "port": port, "family": 2, "proto": 0, "flags": 0}]
+        resolver._inner.resolve = fake
+        self.assertIsInstance(resolver, net.GuardedResolver)
+        ctx = self.context("http://rebind.example.com/a.pdf", allow_private_urls=False)
+        ctx.http = session
+        try:
+            with self.assertRaisesRegex(PermanentError, "private"):
+                await DirectSource().fetch(ctx)
+        finally:
+            await session.close()
+
+    # ── yt-dlp ──────────────────────────────────────────────────────
+    def video(self, name="clip.mp4", seconds=2, size="640x360") -> Path:
+        target = self.files / name
+        subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"testsrc2=size={size}:rate=10", "-t", str(seconds), "-c:v", "libx264", "-preset", "ultrafast",
+                        "-g", "10", "-pix_fmt", "yuv420p", "-y", str(target)], check=True)
+        return target
+
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg")
+    async def test_ytdlp_hls(self):
+        source = self.video()
+        subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(source), "-c", "copy", "-hls_time", "1",
+                        "-hls_list_size", "0", str(self.files / "live.m3u8")], check=True)
+        ctx = self.context(f"{self.base}/live.m3u8")
+        got = await YtDlpSource().fetch(ctx)
+        self.assertEqual((got.kind, got.path.suffix), ("video", ".mp4"))
+        info = await media.probe(got.path)
+        self.assertEqual((info.duration, info.width, info.height), (2, 640, 360))
+        self.assertIn("yt_dlp", ctx.job.command)
+        self.assertEqual(Registry.discover().best(ctx.url).name, "yt-dlp")
+
+    async def test_ytdlp_errors_are_readable(self):
+        with self.assertRaises(JobError) as caught:
+            await YtDlpSource().fetch(self.context(f"{self.base}/gone.pdf"))
+        self.assertIn("404", caught.exception.reason)
+        with self.assertRaises(UnsupportedURL):
+            await YtDlpSource().fetch(self.context(f"{self.base}/page"))
+
+    async def test_ytdlp_is_killed_on_cancel(self):
+        ctx = self.context(f"{self.base}/slow")
+        task = asyncio.create_task(ctx.run([shutil.which("python") or "python", "-c", "import time; time.sleep(60)"]))
+        await asyncio.sleep(0.5)
+        task.cancel()
+        async with asyncio.timeout(5):
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+    async def test_stall_and_timeout(self):
+        python = shutil.which("python") or "python"
+        result = await proc.run([python, "-c", "import time; print('x', flush=True); time.sleep(60)"], stall=1.5, timeout=30)
+        self.assertEqual((result.timed_out, result.out), ("stall", "x"))
+        result = await proc.run([python, "-u", "-c", "import time\nwhile 1: print(1); time.sleep(.2)"], timeout=2, stall=20)
+        self.assertEqual(result.timed_out, "total")
+        result = await proc.run([python, "-c", "print('\\n'.join(map(str, range(5000))))"], tail_lines=3)
+        self.assertEqual(result.out, "4997\n4998\n4999")
+
+    def test_links(self):
+        for url in ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3", "https://youtu.be/dQw4w9WgXcQ?si=x",
+                    "https://youtube.com/shorts/dQw4w9WgXcQ", "https://m.youtube.com/live/dQw4w9WgXcQ"):
+            self.assertEqual(youtube_id(url), "dQw4w9WgXcQ", url)
+        self.assertEqual(youtube_id("https://notyoutube.com/watch?v=dQw4w9WgXcQ"), "")
+        self.assertEqual(canonical_url("HTTPS://CDN.x/a.mp4?b=2&a=1&Expires=9&X-Amz-Signature=z#t=1"),
+                         canonical_url("https://cdn.x/a.mp4?a=1&b=2&token=q"))
+        self.assertNotEqual(canonical_url("https://x/a?id=1"), canonical_url("https://x/a?id=2"))
+        self.assertIn("height<=720", format_selector("720"))
+        self.assertEqual(format_selector("audio"), "ba/b")
+        command = YtDlpSource().command(self.context("https://x/--exec=evil"))
+        self.assertEqual(command[-2:], ["--", "https://x/--exec=evil"])
+
+    async def test_registry_falls_back_and_survives_bad_plugins(self):
+        plugins = self.folder / "plugins"
+        plugins.mkdir()
+        (plugins / "broken.py").write_text("raise RuntimeError('no')")
+        (plugins / "mine.py").write_text(
+            "from telebatch.sources import Source\n"
+            "class Mine(Source):\n    name = 'mine'\n"
+            "    def score(self, url): return 99 if 'mine' in url else 0\n"
+            "    async def fetch(self, ctx): ...\n")
+        with self.assertLogs("telebatch.sources", "ERROR"):
+            registry = Registry.discover(plugins)
+        self.assertEqual(registry.best("https://mine/x").name, "mine")
+        self.assertEqual([s.name for s in registry.candidates("https://x/page")], ["yt-dlp", "direct"])
+        self.assertEqual(registry.best("https://x/a.pdf").name, "direct")
+
+    # ── the whole way: real sources, real scheduler, a folder as storage ─
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg")
+    async def test_end_to_end(self):
+        self.video("lecture.mp4")
+        async with self.core() as core:
+            storage = LocalStorage(self.folder / "stored")
+            scheduler = Scheduler(core.settings, core.store, Registry.discover(), storage, self.http)
+            await scheduler.start()
+            items = [replace(i, url=i.url.replace("http://x", self.base))
+                     for i in links("notes.pdf", "lecture.mp4", "gone.pdf", "named")]
+            run = await scheduler.submit(5, "Mixed", items)
+            await self.wait_for(lambda: not scheduler.runs, 60)
+            await scheduler.stop()
+            self.assertEqual(dict(run.counts), {Outcome.UPLOADED: 3, Outcome.FAILED: 1})
+            rows, _ = await core.store.items_page(run.batch_id)
+            self.assertEqual([r["kind"] for r in rows], ["document", "video", "document"])
+            self.assertEqual(len([p for p in (self.folder / "stored").rglob("*") if p.is_file()]), 3)
+
+    # ── media helpers ───────────────────────────────────────────────
+    @unittest.skipUnless(FFMPEG, "needs ffmpeg")
+    async def test_thumbnail_and_splitting(self):
+        clip = self.video("long.mp4", seconds=12, size="1280x720")
+        thumb = await media.thumbnail(clip, 12, self.folder / "t.jpg")
+        info = await media.probe(thumb)
+        self.assertEqual((info.width, info.height), (320, 180))
+        out = self.folder / "parts"
+        out.mkdir()
+        parts = await media.split_video(clip, clip.stat().st_size // 3, out)
+        lengths = [(await media.probe(p)).duration for p in parts]
+        self.assertTrue(len(parts) >= 3 and 11 <= sum(lengths) <= 14, lengths)
+        pieces = await media.split_bytes(clip, 100_000, out)
+        self.assertEqual(b"".join(p.read_bytes() for p in pieces), clip.read_bytes())
+        self.assertTrue(all(p.stat().st_size <= 100_000 for p in pieces))
+        (self.folder / "x.mp4").write_bytes(b"not a video")
+        self.assertEqual((await media.probe(self.folder / "x.mp4")).duration, 0)

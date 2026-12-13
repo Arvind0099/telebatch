@@ -1,0 +1,361 @@
+"""Commands and buttons with a pretend Telegram."""
+import asyncio
+import time
+import unittest
+from collections import Counter
+from dataclasses import replace
+from io import BytesIO
+from types import SimpleNamespace
+
+from telebatch.app import App
+from telebatch.bot import handlers, router, views
+from telebatch.bot.access import Access, Level
+from telebatch.bot.reporter import Reporter
+from telebatch.core.batchfile import parse_batch
+from telebatch.core.models import Job, Lane, Outcome, Run, State
+from telebatch.storage.telegram import TelegramStorage, message_link
+from telebatch.utils.cache import TTLCache
+from tests.helpers import SETTINGS, CoreTest, FakeSource
+
+OWNER, SUDO, USER, STRANGER = 1, 2, 3, 99
+
+
+class FloodWait(Exception):
+    value = 1
+
+
+class Message:
+    def __init__(self, client, text="", user=USER, **extra):
+        self.client, self.text, self.caption, self.from_user = client, text, None, SimpleNamespace(id=user, first_name="T<b>")
+        self.document = self.photo = self.reply_to_message = None
+        self.edits, self.markup = [], None
+        self.__dict__.update(extra)
+
+    async def reply_text(self, text, reply_markup=None):
+        note = Message(self.client, text)
+        note.markup = reply_markup
+        self.client.replies.append(note)
+        return note
+
+    async def reply_document(self, document):
+        self.client.documents.append(document)
+
+    async def edit_text(self, text, reply_markup=None):
+        if self.client.edit_errors:
+            raise self.client.edit_errors.pop(0)
+        self.text, self.markup = text, reply_markup
+        self.edits.append(text)
+
+    async def edit_reply_markup(self, markup):
+        self.markup = markup
+
+    async def download(self, in_memory=False, file_name=None):
+        return BytesIO(self.data)
+
+    async def delete(self):
+        self.client.deleted.append(self)
+
+    def buttons(self):
+        return [b.callback_data for row in self.markup.inline_keyboard for b in row] if self.markup else []
+
+
+class Query:
+    def __init__(self, data, message, user=USER):
+        self.data, self.message, self.from_user, self.alerts = data, message, SimpleNamespace(id=user), []
+
+    async def answer(self, text="", show_alert=False):
+        self.alerts.append((text, show_alert))
+
+
+class Client:
+    def __init__(self):
+        self.replies, self.documents, self.deleted, self.copied, self.edit_errors = [], [], [], [], []
+        self.sent, self.fail, self.is_connected = [], [], False
+
+    async def send_message(self, chat_id, text, **_):
+        message = Message(self, text, chat_id)
+        self.replies.append(message)
+        return message
+
+    async def send_document(self, chat_id=None, document=None, **kw):
+        if self.fail:
+            raise self.fail.pop(0)
+        self.sent.append(("document", document, kw))
+        return SimpleNamespace(id=len(self.sent), chat=SimpleNamespace(id=-1001234), pin=self.pin)
+
+    async def send_video(self, chat_id=None, video=None, **kw):
+        if self.fail:
+            raise self.fail.pop(0)
+        await kw["progress"](50, 100)
+        self.sent.append(("video", video, kw))
+        return SimpleNamespace(id=len(self.sent), chat=SimpleNamespace(id=-1001234))
+
+    async def pin(self, **_):
+        self.pinned = True
+
+    async def copy_message(self, *args):
+        if self.fail:
+            raise self.fail.pop(0)
+        self.copied.append(args)
+
+
+class BotTest(CoreTest):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.c = self.core(source=FakeSource(delay=0.02))
+        await self.c.__aenter__()
+        client = Client()
+        app = SimpleNamespace(
+            settings=replace(self.c.settings, owner_ids=(OWNER,), sudo_ids=(SUDO,)), store=self.c.store,
+            scheduler=self.c.scheduler, sync=self.c.sync, client=client, pending=TTLCache(60), last_query=TTLCache(60), deliveries={})
+        app.access = Access(app.settings, self.c.store)
+        for name in ("user_options", "save_user_options", "thumb_path", "announce", "resume"):
+            setattr(app, name, getattr(App, name).__get__(app))
+
+        async def system():
+            return {"memory_mb": 100, "memory_limit_mb": 512, "disk_free_gb": 5, "uptime": 60, "cpu": 1.0, "db_size": 1}
+        app.system = system
+        app.reporter = Reporter(app)
+        self.c.scheduler.on_finished.append(app.reporter.finished)
+        self.app, self.client = app, client
+        await app.access.allow(USER, "Anna")
+
+    async def asyncTearDown(self):
+        await self.c.__aexit__()
+
+    async def say(self, text, user=USER, **extra):
+        self.client.replies.clear()
+        await router.dispatch_command(self.app, Message(self.client, text, user, **extra))
+        return self.client.replies[-1] if self.client.replies else None
+
+    async def press(self, data, message=None, user=USER):
+        query = Query(data, message or Message(self.client), user)
+        await router.dispatch_button(self.app, query)
+        return query
+
+    async def offer(self, text, name="Physics.txt", user=USER):
+        self.client.replies.clear()
+        message = Message(self.client, user=user, document=SimpleNamespace(file_name=name, file_size=len(text)), data=text.encode())
+        await handlers.on_document(self.app, message)
+        return self.client.replies[-1]
+
+    async def test_levels(self):
+        for user, level in ((OWNER, 3), (SUDO, 2), (USER, 1), (STRANGER, 0)):
+            self.assertEqual(await self.app.access.level(user), level)
+        self.assertIn("private bot", (await self.say("/start", STRANGER)).text)
+        self.assertIn("private bot", (await self.say("/status", STRANGER)).text)
+        for command in router.COMMANDS.values():
+            if command.level >= Level.SUDO:
+                self.assertIsNone(await self.say(f"/{command.name}", USER), command.name)
+                self.assertIsNone(await self.say(f"/{command.name}", STRANGER), command.name)
+        self.assertNotIn("/backup", (await self.say("/help", USER)).text)
+        self.assertIn("/backup", (await self.say("/help", OWNER)).text)
+        self.assertEqual((await self.press("set:quality:360", user=STRANGER)).alerts[0][1], True)
+        self.assertIn("&lt;b&gt;", (await self.say("/start", USER)).text)
+
+    async def test_allow_and_deny(self):
+        self.assertIn("may use", (await self.say("/allow 77 Bob", SUDO)).text)
+        self.assertEqual(await self.app.access.level(77), Level.USER)
+        self.assertIn("numeric", (await self.say("/allow bob", SUDO)).text)
+        self.assertIn("already", (await self.say(f"/allow {OWNER}", SUDO)).text)
+        self.assertIn("Removed", (await self.say("/deny 77", SUDO)).text)
+        self.assertEqual(await self.app.access.level(77), Level.NOBODY)
+
+    async def test_batch_from_file_to_summary(self):
+        card = await self.offer("A: http://x/a\nB: http://x/gone\nnope\nA again: http://x/a")
+        self.assertIn("2 link(s)", card.text)
+        self.assertIn("1 repeated", card.text)
+        token = card.buttons()[0].split(":")[1]
+        await self.press(f"new:{token}:480", card)
+        self.assertIn("480p", card.text)
+        other = await self.press(f"new:{token}:go", card, user=SUDO)
+        self.assertIn("expired", other.alerts[0][0], "only the sender may start it")
+        await self.press(f"new:{token}:go", card)
+        twice = await self.press(f"new:{token}:go", card)
+        self.assertIn("expired", twice.alerts[0][0])
+        await self.c.idle()
+        await self.wait_for(lambda: "Done" in card.text)
+        self.assertIn("1 uploaded", card.text)
+        self.assertIn("retry:all", card.buttons())
+        self.assertEqual((await self.app.user_options(USER))["quality"], "480")
+        document = self.client.sent[-1][1]
+        again = parse_batch(document.getvalue(), document.name)
+        self.assertEqual([i.url for i in again.items], ["http://x/gone"])
+
+    async def test_batch_that_is_known_completely(self):
+        for _ in range(2):
+            card = await self.offer("A: http://x/a")
+            await self.press(f"new:{card.buttons()[0].split(':')[1]}:go", card)
+            await self.c.idle()
+            await self.wait_for(lambda card=card: "Done" in card.text)
+        self.assertIn("1 were in the library", card.text)
+        self.assertEqual(self.app.reporter._cards, {})
+
+    async def test_bad_files(self):
+        self.assertIn("No links", (await self.offer("nothing")).text)
+        self.assertIn(".txt", (await self.offer("x", "a.exe")).text)
+        big = Message(self.client, document=SimpleNamespace(file_name="a.txt", file_size=99 * 1024 * 1024))
+        await handlers.on_document(self.app, big)
+        self.assertIn("too big", self.client.replies[-1].text)
+        await handlers.on_links(self.app, Message(self.client, "look: http://x/pasted and more"))
+        self.assertIn("1 link(s)", self.client.replies[-1].text)
+        await handlers.on_links(self.app, Message(self.client, "hello"))
+        self.assertIn("/status", self.client.replies[-1].text)
+
+    async def test_cancel_needs_a_second_tap_and_the_right_person(self):
+        self.c.source.delay = 5
+        run = await self.c.scheduler.submit(USER, "Mine", parse_batch("A: http://x/a\nB: http://x/b").items)
+        message = Message(self.client)
+        self.assertIn("not your batch", (await self.press(f"cancel:{run.id}:yes", message, user=77)).alerts[0][0]
+                      if not await self.app.access.allow(77) else "")
+        await self.press(f"cancel:{run.id}", message)
+        self.assertEqual(run.open, 2)
+        self.assertEqual(message.buttons(), [f"cancel:{run.id}:yes", f"keep:{run.id}"])
+        self.assertIn("2 cancelled", views.summary(run) if await self.c.scheduler.cancel_run(run.id) else "")
+        self.assertIn("over already", (await self.press(f"cancel:{run.id}:yes")).alerts[0][0])
+        self.assertIn("Nothing of yours", (await self.say("/cancel")).text)
+
+    async def test_cancel_command(self):
+        self.c.source.delay = 5
+        run = await self.c.scheduler.submit(USER, "Mine", parse_batch("A: http://x/a\nB: http://x/b").items)
+        self.assertIn("File 2 cancelled", (await self.say("/cancel 2")).text)
+        self.assertIn("not in your queue", (await self.say("/cancel 2")).text)
+        await self.c.scheduler.submit(USER, "Other", parse_batch("C: http://x/c").items)
+        self.assertIn("Which one", (await self.say("/cancel")).text)
+        await self.press("cancel:all")
+        self.assertEqual((run.open, self.c.scheduler.runs_of(USER)), (0, []))
+
+    async def test_library_and_delivery(self):
+        await self.c.scheduler.submit(USER, "Lib & more", parse_batch("\n".join(f"T{i}: http://x/{i}" for i in range(25))).items)
+        await self.c.idle()
+        listing = await self.say("/files")
+        batch = next(b for b in listing.buttons() if b.startswith("batch:"))
+        await self.press(batch, listing)
+        self.assertIn("Lib &amp; more", listing.text)
+        batch_id = batch.split(":")[1]
+        for data in listing.buttons():
+            self.assertLessEqual(len(data.encode()), 64)
+        original, asyncio_sleep = handlers.asyncio.sleep, asyncio.sleep
+        handlers.asyncio.sleep = lambda s: asyncio_sleep(0)
+        try:
+            self.client.fail = [FloodWait(), KeyError("gone"), KeyError("gone")]
+            await self.press(f"send:{batch_id}:20:0", listing)
+            await self.app.deliveries[USER]
+        finally:
+            handlers.asyncio.sleep = original
+        self.assertEqual(len(self.client.copied), 3)
+        self.assertIn("3 file(s) sent", self.client.replies[-1].text)
+        self.assertIn("2 could not", self.client.replies[-1].text)
+        found = await self.say("/search T7")
+        await self.press(found.buttons()[0])
+        self.assertEqual(len(self.client.copied), 4)
+        self.assertIn("Usage", (await self.say("/search")).text)
+        self.assertIn("No batch", (await self.say("/files zzz")).text)
+
+    async def test_settings_status_stats(self):
+        card = await self.say("/settings")
+        await self.press("set:quality:1080", card)
+        await self.press("set:force", card)
+        await self.press("set:quality:nonsense", card)
+        options = await self.app.user_options(USER)
+        self.assertEqual((options["quality"], options["force"]), ("1080", True))
+        await self.say("/caption by <me>")
+        self.assertIn("by &lt;me&gt;", (await self.say("/settings")).text)
+        self.assertIn("Nothing is running", (await self.say("/status")).text)
+        self.assertIn("batches", (await self.say("/stats", SUDO)).text)
+        self.assertIn("Anna", (await self.say("/users", SUDO)).text)
+        self.assertIn("nothing to retry", (await self.say("/retry")).text)
+
+    async def test_cookies_are_checked_and_stay_secret(self):
+        bad = Message(self.client, document=SimpleNamespace(file_name="c.txt", file_size=5), data=b"hello")
+        self.assertIn("not a Netscape", (await self.say("/cookies", OWNER, reply_to_message=bad)).text)
+        line = ".site.com\tTRUE\t/\tTRUE\t0\tSID\tsupersecret"
+        good = Message(self.client, document=SimpleNamespace(file_name="c.txt", file_size=5),
+                       data=f"# Netscape\r\n{line}\r\n#HttpOnly_{line}\n".encode())
+        reply = await self.say("/cookies", OWNER, reply_to_message=good)
+        self.assertIn("2 cookie(s)", reply.text)
+        self.assertNotIn("supersecret", reply.text)
+        self.assertIn(good, self.client.deleted)
+        self.assertIsNone(await self.say("/cookies", SUDO))
+        path = await App.cookies_for(self.app, self.folder)
+        self.assertIn("supersecret", path.read_text())
+
+    async def test_errors_do_not_leak(self):
+        async def broken(app, message, args):
+            raise RuntimeError("database password is 123")
+        router.COMMANDS["broken"] = router.Command("broken", "", Level.USER, broken)
+        try:
+            with self.assertLogs("telebatch.bot", "ERROR"):
+                reply = await self.say("/broken")
+            self.assertNotIn("123", reply.text)
+        finally:
+            del router.COMMANDS["broken"]
+
+    async def test_card_edits_respect_flood_limits(self):
+        self.c.source.delay = 5
+        run = await self.c.scheduler.submit(USER, "Mine", parse_batch("A: http://x/a").items)
+        message = Message(self.client)
+        await self.app.reporter.attach(run, message)
+        card = self.app.reporter._cards[run.id]
+        self.client.edit_errors = [FloodWait()]
+        await self.app.reporter._edit(card, "x")
+        self.assertGreater(card.next_edit, time.monotonic() + 2)
+        self.client.edit_errors = [type("MessageIdInvalid", (Exception,), {})()]
+        await self.app.reporter._edit(card, "y")
+        self.assertNotIn(run.id, self.app.reporter._cards)
+
+    # ── storage ─────────────────────────────────────────────────────
+    async def test_telegram_upload_retries_the_send_only(self):
+        storage = TelegramStorage(self.client, replace(SETTINGS, storage_chat=-1001234, split_mb=1), self.app.user_options)
+        job = Job(USER, "b", "B<1>", 3, "T & co", "http://x", "f", "720", Lane.LIGHT)
+        path = self.folder / "big.zip"
+        path.write_bytes(b"z" * (2 * 1024 * 1024 + 5))
+        from telebatch.sources import Fetched
+        from telebatch.storage import telegram
+        original, real_sleep = telegram.asyncio.sleep, asyncio.sleep
+        telegram.asyncio.sleep = lambda s: real_sleep(0)
+        try:
+            self.client.fail = [FloodWait()]
+            parts = await storage.upload(job, Fetched(path), self.folder)
+            self.assertEqual([p.size for p in parts], [1024 * 1024, 1024 * 1024, 5])
+            self.assertEqual(parts[0].link, "https://t.me/c/1234/1")
+            self.assertIn("T &amp; co", self.client.sent[0][2]["caption"])
+            self.assertIn("Part 1/3", self.client.sent[0][2]["caption"])
+            self.assertFalse(path.exists())
+            small = self.folder / "s.pdf"
+            small.write_bytes(b"x")
+            self.client.fail = [OSError("a"), OSError("b"), OSError("c")]
+            with self.assertRaisesRegex(Exception, "upload failed"):
+                await storage.upload(job, Fetched(small), self.folder)
+        finally:
+            telegram.asyncio.sleep = original
+        self.assertEqual(message_link(12, 3), "")
+        self.assertTrue(await storage.put_backup(small, "x"))
+        self.assertTrue(self.client.pinned)
+
+
+class ViewTest(unittest.TestCase):
+    def run_with(self, n):
+        run = Run(1, "b", "Name <x> " + "y" * 300)
+        for i in range(n):
+            job = Job(1, "b", run.name, i, "Title <b> " + "z" * 300, "http://x", f"f{i}", "720", Lane.HEAVY)
+            job.state = State.DOWNLOADING
+            job.progress.start("Downloading")
+            job.progress.update(50, 100)
+            run.jobs[job.id] = job
+        run.counts = Counter({Outcome.UPLOADED: 3, Outcome.FAILED: 1})
+        return run
+
+    def test_messages_fit_and_are_escaped(self):
+        for n in (0, 1, 500):
+            text = views.card(self.run_with(n))
+            self.assertLess(len(text), 4096)
+            self.assertNotIn("<x>", text)
+        slots = {k: {"busy": 1, "limit": 2} for k in ("heavy", "light", "upload")}
+        self.assertLess(len(views.overview([self.run_with(3)] * 60, slots, "sys")), 4096)
+        self.assertLess(len(views.summary(self.run_with(0))), 4096)
+        parsed = parse_batch("\n".join(["bad"] * 900 + ["T" * 500 + ": http://x/" + "y" * 900]))
+        self.assertLess(len(views.preview("n" * 900, parsed, "720", True)), 4096)
+        self.assertLess(len(router.help_text(Level.OWNER)), 4096)
+        job = Job(1, "b", "B" * 900, 1, "T" * 900, "u", "f", "720", Lane.HEAVY)
+        self.assertLess(len(TelegramStorage.caption(job, "Part 1/2", {"caption": "c" * 900})), 1024)

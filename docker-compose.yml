@@ -1,0 +1,29 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    ports:
+      # only this machine; put a proxy with HTTPS in front (docs/DEPLOY.md)
+      - "127.0.0.1:${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DATA_DIR: /data
+    volumes:
+      - data:/data
+      - ./plugins:/app/plugins:ro
+    restart: unless-stopped
+    stop_grace_period: 40s   # time to save the queue
+    init: false              # the image brings its own (tini)
+
+  # docker compose --profile mongo up -d   and   MONGO_URI=mongodb://mongo:27017
+  mongo:
+    image: mongo:7
+    profiles: [mongo]
+    command: ["--wiredTigerCacheSizeGB", "0.25"]
+    volumes:
+      - mongo:/data/db
+    restart: unless-stopped
+
+volumes:
+  data:
+  mongo:

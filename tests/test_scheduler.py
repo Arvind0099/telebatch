@@ -1,0 +1,251 @@
+import asyncio
+import random
+import time
+
+from telebatch.core.models import Item, Lane, Outcome, State
+from tests.helpers import CoreTest, FakeSource, FakeStorage, links
+
+
+class SchedulerTest(CoreTest):
+    async def outcomes(self, core):
+        rows = await core.db.rows("SELECT outcome, COUNT(*) AS n FROM events GROUP BY outcome")
+        return {r["outcome"]: r["n"] for r in rows}
+
+    async def assert_nothing_left(self, core):
+        self.assertEqual(await core.db.value("SELECT COUNT(*) FROM queue"), 0)
+        self.assertFalse(core.scheduler._tasks or core.scheduler._active_files or core.scheduler._parked)
+        self.assertEqual(list(core.settings.work_dir.iterdir()), [])
+        self.assertEqual(core.scheduler._ready_count, 0)
+
+    async def test_batch_runs_to_the_end(self):
+        async with self.core() as core:
+            run = await core.scheduler.submit(7, "Physics", links(*[f"v{i}" for i in range(20)], "gone", "fail"))
+            self.assertEqual(run.total, 22)
+            await core.idle()
+            self.assertEqual(run.counts[Outcome.UPLOADED], 20)
+            self.assertEqual(run.counts[Outcome.FAILED], 2)
+            self.assertEqual((run.open, run.settled, run.total), (0, 22, 22))
+            self.assertEqual(await self.outcomes(core), {"uploaded": 20, "failed": 2})
+            self.assertEqual(core.source.calls["http://x/gone"], 1, "permanent errors are not retried")
+            self.assertEqual(core.done, [run])
+            await self.assert_nothing_left(core)
+            page, total = await core.store.batches_page()
+            self.assertEqual((total, page[0]["items"]), (1, 20))
+
+    async def test_retry_policy(self):
+        import telebatch.core.scheduler as module
+        original, module.backoff = module.backoff, lambda attempt: 0.01
+        try:
+            async with self.core() as core:
+                run = await core.scheduler.submit(7, "B", links("flaky", "fail"))
+                await core.idle()
+                self.assertEqual(core.source.calls["http://x/flaky"], 2)
+                self.assertEqual(core.source.calls["http://x/fail"], 2)
+                self.assertEqual(dict(run.counts), {Outcome.UPLOADED: 1, Outcome.FAILED: 1})
+                failures, _ = await core.store.failures_page()
+                self.assertNotIn("hunter22", failures[0]["detail"])
+        finally:
+            module.backoff = original
+
+    async def test_known_files_never_take_a_slot(self):
+        async with self.core(source=FakeSource(delay=0.4), heavy_slots=1) as core:
+            names = [f"v{i}" for i in range(3000)]
+            first = await core.scheduler.submit(7, "Old", links(*names[:1]))
+            await core.idle()
+            self.assertEqual(first.counts[Outcome.UPLOADED], 1)
+            now = time.time()
+            items = links(*names)
+            fid = core.source.file_id
+            await core.db.write(lambda c: c.executemany(
+                "INSERT INTO files (id, url, created_at, updated_at) VALUES (?,?,?,?) ON CONFLICT (id) DO NOTHING",
+                [(fid(i.url), i.url, now, now) for i in items[:2900]]) and None)
+            await core.scheduler.submit(8, "Busy", [Item(1, "long", "http://x/long")])
+            await self.wait_for(lambda: core.scheduler._downloading)
+            started = time.perf_counter()
+            run = await core.scheduler.submit(7, "Big", items[:2900])
+            await self.wait_for(lambda: run.counts[Outcome.EXISTING] == 2900)
+            self.assertLess(time.perf_counter() - started, 3.0)
+            await core.idle()
+            self.assertEqual(core.source.started.count("http://x/v5"), 0)
+            page, _ = await core.store.batches_page("Big")
+            self.assertEqual(page[0]["items"], 2900)
+
+    async def test_documents_do_not_wait_for_videos(self):
+        async with self.core(source=FakeSource(delay=3), heavy_slots=1) as core:
+            run = await core.scheduler.submit(7, "Mix", links("a", "b", *[f"n{i}.pdf" for i in range(40)]))
+            await self.wait_for(lambda: run.counts[Outcome.UPLOADED] == 40, 5)
+            self.assertEqual(core.source.now[Lane.HEAVY], 1)
+            await core.scheduler.cancel_run(run.id)
+            self.assertEqual(core.source.peak[Lane.HEAVY], 1)
+            self.assertTrue(1 < core.source.peak[Lane.LIGHT] <= 4)
+
+    async def test_fair_between_users(self):
+        async with self.core(source=FakeSource(delay=0.01), heavy_slots=1) as core:
+            await core.scheduler.submit(1, "Huge", links(*[f"a{i}" for i in range(200)]))
+            await self.wait_for(lambda: len(core.source.started) >= 3)
+            await core.scheduler.submit(2, "Small", [Item(1, "b", "http://x/b0"), Item(2, "b", "http://x/b1")])
+            await self.wait_for(lambda: "http://x/b1" in core.source.started)
+            self.assertLess(core.source.started.index("http://x/b1"), 14)
+
+    async def test_backlog_is_bounded(self):
+        async with self.core(storage=FakeStorage(delay=0.01), upload_slots=1, ready_limit=5) as core:
+            run = await core.scheduler.submit(7, "Docs", links(*[f"d{i}.pdf" for i in range(60)]))
+            worst = 0
+            while core.scheduler.runs:
+                worst = max(worst, core.scheduler._ready_count)
+                await asyncio.sleep(0.001)
+            self.assertLessEqual(worst, 5 + core.settings.light_slots)
+            self.assertEqual(run.counts[Outcome.UPLOADED], 60)
+
+    async def test_same_file_twice_is_fetched_once(self):
+        async with self.core(source=FakeSource(delay=0.05)) as core:
+            a = await core.scheduler.submit(1, "A", links("same", "x1"))
+            b = await core.scheduler.submit(2, "B", links("same"))
+            await core.idle()
+            self.assertEqual(core.source.calls["http://x/same"], 1)
+            # Either batch may be first in line; together it is one upload.
+            self.assertEqual(a.counts + b.counts, {Outcome.UPLOADED: 2, Outcome.EXISTING: 1})
+            page, _ = await core.store.batches_page(order="name")
+            self.assertEqual([p["items"] for p in page], [2, 1])
+
+    async def test_force_downloads_again(self):
+        async with self.core() as core:
+            await core.scheduler.submit(1, "A", links("v"))
+            await core.idle()
+            run = await core.scheduler.submit(1, "A", links("v"), force=True)
+            await core.idle()
+            self.assertEqual((core.source.calls["http://x/v"], run.counts[Outcome.UPLOADED]), (2, 1))
+            self.assertEqual((await core.store.batches_page())[0][0]["items"], 1)
+
+    async def test_cancel_batch(self):
+        async with self.core(source=FakeSource(delay=0.05), storage=FakeStorage(delay=0.05)) as core:
+            run = await core.scheduler.submit(1, "A", links(*[f"v{i}" for i in range(300)]))
+            other = await core.scheduler.submit(2, "B", links("keep1", "keep2"))
+            await self.wait_for(lambda: core.storage.uploaded)
+            count = await core.scheduler.cancel_run(run.id)
+            started = len(core.source.started)
+            self.assertGreater(count, 250)
+            self.assertEqual(run.open, 0)
+            self.assertEqual(run.settled, 300)
+            await core.idle()
+            self.assertEqual(other.counts[Outcome.UPLOADED], 2)
+            self.assertLessEqual(len(core.source.started) - started, 2, "nothing new may start after a cancel")
+            totals = await self.outcomes(core)
+            self.assertEqual(sum(totals.values()), 302)
+            self.assertEqual(totals["uploaded"], len(core.storage.uploaded))
+            await self.assert_nothing_left(core)
+
+    async def test_cancel_one_job_in_each_state(self):
+        async with self.core(source=FakeSource(delay=0.1), heavy_slots=1, upload_slots=1) as core:
+            run = await core.scheduler.submit(1, "A", links("a", "b", "c"))
+            await self.wait_for(lambda: core.scheduler._downloading)
+            jobs = list(run.jobs.values())
+            self.assertTrue(await core.scheduler.cancel_job(jobs[2].id))      # waiting
+            self.assertTrue(await core.scheduler.cancel_job(jobs[0].id))      # downloading
+            self.assertFalse(await core.scheduler.cancel_job(jobs[0].id))     # already over
+            await core.idle()
+            self.assertEqual(dict(run.counts), {Outcome.CANCELLED: 2, Outcome.UPLOADED: 1})
+            await self.assert_nothing_left(core)
+
+    async def test_random_cancels_never_double_count(self):
+        rng = random.Random(5)
+        async with self.core(source=FakeSource(delay=0.003), storage=FakeStorage(delay=0.002)) as core:
+            runs = [await core.scheduler.submit(u, f"B{u}", links(*[f"{u}-{i}" + (".pdf" if i % 3 else "")
+                                                                    for i in range(150)])) for u in (1, 2, 3)]
+            while core.scheduler.runs:
+                jobs = [j for r in core.scheduler.runs.values() for j in r.jobs.values()]
+                for job in rng.sample(jobs, min(4, len(jobs))):
+                    await core.scheduler.cancel_job(job.id)
+                await asyncio.sleep(0.001)
+            await core.idle()
+            for run in runs:
+                self.assertEqual((run.open, run.settled), (0, 150))
+            totals = await self.outcomes(core)
+            self.assertEqual(sum(totals.values()), 450)
+            self.assertEqual(totals["uploaded"], len(core.storage.uploaded), "an accepted upload is always recorded")
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM files"), totals["uploaded"])
+            await self.assert_nothing_left(core)
+
+    async def test_clean_restart_loses_nothing(self):
+        source = FakeSource(delay=0.03)
+        async with self.core(source=source) as core:
+            await core.scheduler.submit(1, "A", links(*[f"v{i}" for i in range(40)]))
+            await self.wait_for(lambda: len(core.storage.uploaded) >= 5)
+            await core.scheduler.stop()
+            done = await core.db.value("SELECT COUNT(*) FROM files")
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM queue WHERE state = 'queued'"), 40 - done)
+            self.assertEqual(await self.outcomes(core), {"uploaded": done}, "stopping records no failures")
+        async with self.core() as again:
+            runs = await again.scheduler.resume()
+            self.assertEqual(runs[0].total, 40 - done)
+            await again.idle()
+            self.assertEqual(await again.db.value("SELECT COUNT(*) FROM files"), 40)
+            self.assertEqual(await again.db.value("SELECT MAX(crashes) FROM queue"), None)
+
+    async def test_only_the_running_file_is_blamed_for_a_crash(self):
+        core = self.core(source=FakeSource(delay=30), heavy_slots=1)
+        await core.__aenter__()
+        await core.scheduler.submit(1, "A", links("killer", "innocent1", "innocent2"))
+        await self.wait_for(lambda: core.source.started)
+        await asyncio.sleep(0.05)
+        await core.kill()
+        for crash in (1, 2):
+            again = self.core(source=FakeSource(delay=30), heavy_slots=1, max_crashes=2)
+            await again.__aenter__()
+            await again.scheduler.resume()
+            await self.wait_for(lambda: "http://x/killer" in again.source.started)
+            await asyncio.sleep(0.05)
+            rows = await again.db.rows("SELECT crashes, position FROM queue ORDER BY position")
+            self.assertEqual([r["crashes"] for r in rows], [crash, 0, 0])
+            await again.kill()
+        async with self.core(max_crashes=2) as last:
+            await last.scheduler.resume()
+            await last.idle()
+            self.assertEqual(await self.outcomes(last), {"failed": 1, "uploaded": 2})
+            failures, _ = await last.store.failures_page()
+            self.assertIn("crashes", failures[0]["reason"])
+
+    async def test_retry_failed(self):
+        async with self.core() as core:
+            core.storage.fail = True
+            await core.scheduler.submit(1, "A", links("a", "b"))
+            await core.idle()
+            self.assertEqual(await core.store.count_failed(1), 2)
+            core.storage.fail = False
+            runs = await core.scheduler.retry(user_id=1)
+            self.assertEqual(await core.store.count_failed(1), 0)
+            await core.idle()
+            self.assertEqual(runs[0].counts[Outcome.UPLOADED], 2)
+            self.assertEqual(await core.scheduler.retry(user_id=1), [])
+
+    async def test_stress_many_users(self):
+        async with self.core(source=FakeSource(delay=0.001), storage=FakeStorage(delay=0.001)) as core:
+            runs, started = [], time.perf_counter()
+            for u in range(8):
+                runs.append(await core.scheduler.submit(u, f"B{u}", links(
+                    *[f"s{i % 120}" + (".pdf" if i % 2 else "") for i in range(u * 5, u * 5 + 120)])))
+            await core.idle(60)
+            for run in runs:
+                self.assertEqual((run.open, run.settled), (0, 120))
+            self.assertTrue(all(n == 1 for n in core.source.calls.values()), "every file is fetched exactly once")
+            self.assertLessEqual(core.source.peak[Lane.HEAVY], 2)
+            self.assertLessEqual(core.source.peak[Lane.LIGHT], 4)
+            self.assertLessEqual(core.storage.peak, 2)
+            self.assertLess(time.perf_counter() - started, 15)
+            await self.assert_nothing_left(core)
+
+    async def test_locked_batch_is_refused(self):
+        async with self.core() as core:
+            run = await core.scheduler.submit(1, "A", links("a"))
+            await core.idle()
+            await core.store.update_batch(run.batch_id, locked=True)
+            with self.assertRaisesRegex(ValueError, "locked"):
+                await core.scheduler.submit(1, "a", links("b"))
+
+    async def test_states_are_visible(self):
+        async with self.core(source=FakeSource(delay=0.2)) as core:
+            run = await core.scheduler.submit(1, "A", links("a", "b", "c"))
+            await self.wait_for(lambda: len(core.scheduler._downloading) == 2)
+            states = sorted(j.state.value for j in run.jobs.values())
+            self.assertEqual(states, [State.DOWNLOADING.value] * 2 + [State.QUEUED.value])
+            self.assertEqual(core.scheduler.slots()["heavy"], {"busy": 2, "limit": 2, "waiting": 1})

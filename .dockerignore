@@ -1,0 +1,7 @@
+*
+!requirements.txt
+!telebatch
+!plugins
+!deploy/entrypoint.sh
+**/__pycache__
+**/*.pyc

@@ -1,0 +1,119 @@
+"""What a source has to provide, and what it is given to work with."""
+from __future__ import annotations
+
+import hashlib
+import re
+import shlex
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import aiohttp
+
+from telebatch.config import Settings
+from telebatch.core.errors import JobError, PermanentError
+from telebatch.core.models import Job, Lane
+from telebatch.utils import proc
+from telebatch.utils.masking import mask
+from telebatch.utils.text import safe_name
+
+VIDEO_EXT = frozenset("mp4 mkv webm mov m4v avi flv ts mpg mpeg 3gp wmv".split())
+AUDIO_EXT = frozenset("mp3 m4a aac ogg opus flac wav".split())
+DOC_EXT = frozenset("pdf doc docx ppt pptx xls xlsx odt ods odp txt csv md json xml epub mobi djvu "
+                    "zip rar 7z tar gz tgz bz2 xz apk jpg jpeg png gif webp svg srt vtt".split())
+
+# Query parameters that change on every visit but not what the link points to.
+_VOLATILE = re.compile(r"^(?:utm_\w+|token|expires?|signature|sig|hmac|policy|key-pair-id|x-amz-\w[\w-]*|"
+                       r"x-goog-\w[\w-]*|se|sp|sv|sr|st|fbclid|gclid)$", re.I)
+
+
+def canonical_url(url: str) -> str:
+    """The same file under a freshly signed link is still the same file."""
+    parts = urlsplit(url)
+    query = sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _VOLATILE.match(k))
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, urlencode(query), ""))
+
+
+def extension(url: str) -> str:
+    name = urlsplit(url).path.rsplit("/", 1)[-1].lower()
+    return name.rsplit(".", 1)[-1] if "." in name else ""
+
+
+def kind_of(path: Path) -> str:
+    suffix = path.suffix.lower().lstrip(".")
+    return "video" if suffix in VIDEO_EXT else "audio" if suffix in AUDIO_EXT else "document"
+
+
+@dataclass
+class Fetched:
+    path: Path
+    kind: str = ""  # "video" | "audio" | "document"; empty = by file extension
+
+    def __post_init__(self) -> None:
+        self.kind = self.kind or kind_of(self.path)
+
+
+@dataclass
+class FetchContext:
+    """Handed to Source.fetch(). Write only inside `work_dir`: it belongs to
+    this job alone and is deleted afterwards, whatever happens."""
+    job: Job
+    work_dir: Path
+    settings: Settings
+    http: aiohttp.ClientSession
+    cookies_file: Path | None = None
+
+    @property
+    def url(self) -> str:
+        return self.job.url
+
+    @property
+    def progress(self):
+        return self.job.progress
+
+    def target(self, ext: str) -> Path:
+        """A clean file name for the result."""
+        return self.work_dir / f"{safe_name(self.job.title, limit=100)}.{ext.lstrip('.')}"
+
+    async def run(self, argv: Sequence[str], on_line: Callable[[str], None] | None = None) -> proc.ProcResult:
+        """Run a program for this job: timeouts, live output and a clean kill
+        on cancel are taken care of. The (masked) command and, on failure,
+        the last output end up in the failure log."""
+        self.job.command = mask(shlex.join(argv))
+        result = await proc.run(argv, on_line=on_line, timeout=self.settings.job_timeout,
+                                stall=self.settings.stall_timeout, cwd=str(self.work_dir))
+        if result.timed_out == "total":
+            raise PermanentError(f"took longer than {self.settings.job_timeout // 60} minutes",
+                                 mask(result.tail()), self.job.command)
+        if result.timed_out == "stall":
+            raise JobError(f"no progress for {self.settings.stall_timeout}s", mask(result.tail()), self.job.command)
+        return result
+
+
+class Source(ABC):
+    """Subclass, set `name`, implement `score` and `fetch`."""
+
+    name: str = ""
+
+    @abstractmethod
+    def score(self, url: str) -> int:
+        """0 = not mine. Otherwise the best score gets the link: 90+ for "made
+        for this site", about 50 for "generic", 1-10 for "last resort"."""
+
+    @abstractmethod
+    async def fetch(self, ctx: FetchContext) -> Fetched:
+        """Download into ctx.work_dir. Raise JobError / PermanentError with a
+        reason people understand, or UnsupportedURL to let the next source try."""
+
+    def lane(self, url: str) -> Lane:
+        return Lane.HEAVY
+
+    def identity(self, url: str) -> str:
+        """Two links with the same identity are the same file. Override when
+        the site has a stable id (a video id, for example)."""
+        return canonical_url(url)
+
+    def file_id(self, url: str) -> str:
+        return hashlib.sha256(self.identity(url).encode()).hexdigest()[:40]

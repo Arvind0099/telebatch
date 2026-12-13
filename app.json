@@ -1,0 +1,20 @@
+{
+  "name": "TeleBatch",
+  "description": "A batch file of links in, a tidy Telegram library out.",
+  "keywords": ["telegram", "bot", "downloader", "yt-dlp", "asyncio"],
+  "stack": "container",
+  "env": {
+    "API_ID": { "description": "From https://my.telegram.org", "required": true },
+    "API_HASH": { "description": "From https://my.telegram.org", "required": true },
+    "BOT_TOKEN": { "description": "From @BotFather", "required": true },
+    "OWNER_ID": { "description": "Your numeric Telegram id", "required": true },
+    "STORAGE_CHAT": { "description": "Channel id (-100…) where the bot is an administrator", "required": true },
+    "MONGO_URI": { "description": "Strongly recommended here: the disk is wiped on every restart, and the queue survives only with MongoDB", "required": false },
+    "ADMIN_USER": { "description": "Dashboard name", "value": "admin" },
+    "ADMIN_PASSWORD": { "description": "Dashboard password (8 characters or more). Empty: no dashboard", "required": false },
+    "SECRET_KEY": { "description": "Signs the dashboard sessions", "generator": "secret" },
+    "TRUST_PROXY": { "description": "Heroku puts a proxy in front", "value": "true" },
+    "HEAVY_SLOTS": { "description": "Videos at the same time (1 on a 512 MB dyno)", "value": "1" }
+  },
+  "formation": { "web": { "quantity": 1 } }
+}

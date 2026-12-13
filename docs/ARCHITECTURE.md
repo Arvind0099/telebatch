@@ -1,0 +1,80 @@
+# Architecture
+
+One process, one event loop, small modules with one job each.
+
+```
+telebatch/
+  __main__.py      run | demo | check
+  config.py        every setting, validated once
+  app.py           wires everything, start and clean stop
+  log.py           logging on its own thread, masked, with a memory ring for the dashboard
+  core/
+    models.py      Job, Run (a submitted batch), Progress, Outcome
+    scheduler.py   decides what runs; every job ends exactly once
+    batchfile.py   parsing, pure functions
+    errors.py      permanent or transient? what does the user read?
+  sources/         link → file on disk (plugins)
+  storage/         file → Telegram channel (or a folder in demo mode)
+  db/
+    schema.py      tables, triggers, migrations
+    sqlite.py      threads and transactions
+    store.py       everything the bot may ask of the database
+    sync.py        SQLite ⇄ MongoDB
+    remote.py      MongoDB, and a fake one for tests
+  bot/             commands, buttons, the live card
+  web/             dashboard: server, API, static files
+  utils/           processes, network guard, caches, masking, text
+```
+
+## The life of a file
+
+1. `Scheduler.submit` writes the whole batch to the `queue` table, **then** keeps it
+   in memory.
+2. `_admit` asks the library in chunks (memory cache, then SQLite) and settles known
+   files in one transaction. The rest goes into a line per user, per lane.
+3. The dispatcher gives a free download slot to the next user's next file. It never
+   awaits, so it needs no locks.
+4. A worker asks the best source to fetch into the job's own folder. If a source says
+   `UnsupportedURL`, the next one tries.
+5. The finished download waits in a bounded line for an upload slot.
+6. After the upload the job is closed *first* and then recorded: file, batch entry,
+   event and removal from the queue in one transaction.
+
+## Rules worth keeping
+
+| Rule | Why |
+|---|---|
+| `_close` is the only place that ends a job, and it runs before any await | a cancel, a failure and a success can arrive in the same moment; one must win |
+| An upload Telegram accepted is always recorded, even during a cancel or shutdown | otherwise the file is in the channel and nobody knows |
+| While stopping, nothing is settled | the saved queue is what the next start continues from |
+| A slot belongs to a task (`_start`), not to a job | a job has two tasks, download and upload; sharing one release once leaked upload slots |
+| The claim on a file (`_active_files`) is kept until its upload is recorded | in between, a second batch would neither find it in the library nor see it running |
+| Every job has its own folder, removed when it ends | nothing to clean up by name |
+| `asyncio.timeout`, never `wait_for` | on Python 3.11 `wait_for` can swallow a cancel |
+| `in_thread` instead of `to_thread` where files are created | a cancelled `to_thread` keeps running behind your back |
+| No aggregate query over big tables while serving a request | lists read `batch_stats` |
+| Deleting is marking (`deleted = 1`) | an absent row says nothing; a marked one can be merged |
+
+## Stopping
+
+`SIGTERM` → workers are cancelled (children are killed as process groups) → accepted
+uploads finish their commit → running jobs are marked as *queued* again → cards say
+"saved" → the outbox gets a last push → database, HTTP and Telegram are closed. Each
+step has its own time limit.
+
+After a hard kill the jobs that were *running* are still marked so. Each of them gets
+one crash; above `MAX_CRASHES` it is recorded as failed. Jobs that only waited are
+never blamed.
+
+## Security
+
+* Links: only http(s); private, loopback and link-local addresses are refused at
+  every redirect and again at connect time (DNS). yt-dlp gets a check before it
+  starts, but follows redirects on its own: keep the bot out of networks with
+  sensitive internal services if you don't trust your users.
+* Programs are started with argument lists, never through a shell, and the link
+  comes after `--`.
+* Cookies are stored under a `secret:` key: never logged, never in a backup. With
+  MongoDB they are in your MongoDB.
+* Dashboard: signed, stateless sessions; a custom header against cross-site requests;
+  a strict content security policy; every value is escaped.

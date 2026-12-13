@@ -1,0 +1,317 @@
+"""The JSON API of the dashboard. Documented in docs/API.md.
+
+Every answer is {"ok": true, …} or {"ok": false, "error": "for people"}.
+Lists are paged in SQL; actions call the same functions as the bot commands.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+from aiohttp import web
+
+from telebatch.bot.views import QUALITIES
+from telebatch.core.batchfile import batch_name, dump_batch, parse_batch
+from telebatch.core.models import Job, Run, State
+from telebatch.db.store import StoreError
+from telebatch.utils.masking import mask
+from telebatch.utils.text import safe_name
+
+QUEUE_PREVIEW = 40   # waiting jobs listed per batch; the rest is a number
+MAX_STREAMS = 25
+MAX_BULK = 1000
+
+
+def ok(**data) -> web.Response:
+    return web.json_response({"ok": True, **data})
+
+
+def fail(message: str, status: int = 400) -> web.Response:
+    return web.json_response({"ok": False, "error": str(message)}, status=status)
+
+
+async def body(request: web.Request) -> dict:
+    try:
+        data = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    return data if isinstance(data, dict) else {}
+
+
+def number(request: web.Request, name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(request.query.get(name, default))
+    except ValueError:
+        value = default
+    return max(low, min(value, high))
+
+
+def app_of(request: web.Request):
+    return request["web"].app
+
+
+# ── the queue ───────────────────────────────────────────────────────
+def job_view(job: Job) -> dict:
+    p = job.progress
+    return {"id": job.id, "position": job.position, "title": job.title, "url": job.url, "state": job.state.value,
+            "lane": job.lane.value, "phase": p.phase, "percent": round(p.percent, 1), "speed": round(p.speed),
+            "eta": round(p.eta), "done": p.done, "total": p.total}
+
+
+def run_view(run: Run, name: str) -> dict:
+    shown: list[Job] = []
+    waiting = 0
+    for job in list(run.jobs.values()):
+        if job.state is State.QUEUED:
+            waiting += 1
+            if waiting > QUEUE_PREVIEW:
+                continue
+        shown.append(job)
+    order = {State.UPLOADING: 0, State.DOWNLOADING: 1, State.READY: 2, State.QUEUED: 3}
+    shown.sort(key=lambda j: (order.get(j.state, 9), j.position))
+    return {"id": run.id, "name": run.name, "user_id": str(run.user_id), "user": name, "total": run.total,
+            "settled": run.settled, "percent": round(run.percent, 1), "eta": round(run.eta()),
+            "counts": {o.value: n for o, n in run.counts.items()}, "started": run.started,
+            "waiting": waiting, "hidden": max(0, waiting - QUEUE_PREVIEW), "jobs": [job_view(j) for j in shown]}
+
+
+async def queue_snapshot(app) -> dict:
+    users = await app.access.users()
+    scheduler = app.scheduler
+    return {
+        "runs": [run_view(r, users.get(str(r.user_id), "")) for r in list(scheduler.runs.values())],
+        "finished": [{"id": r.id, "name": r.name, "total": r.total, "finished": r.finished, "batch_id": r.batch_id,
+                      "counts": {o.value: n for o, n in r.counts.items()}} for r in list(scheduler.finished)[::-1][:8]],
+        "slots": scheduler.slots(), "system": await app.system()}
+
+
+async def status(request: web.Request) -> web.Response:
+    return ok(**await queue_snapshot(app_of(request)))
+
+
+async def stream(request: web.Request) -> web.StreamResponse:
+    """Server-sent events: a message whenever the picture changes."""
+    app, server = app_of(request), request["web"]
+    if len(server.streams) >= MAX_STREAMS:
+        return fail("Too many open dashboards.", 503)
+    response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-store",
+                                           "X-Accel-Buffering": "no"})
+    await response.prepare(request)
+    me = object()
+    server.streams.add(me)
+    last, quiet = "", time.monotonic()
+    try:
+        while not server.closing.is_set():
+            data = json.dumps(await queue_snapshot(app), separators=(",", ":"))
+            now = time.monotonic()
+            if data != last:
+                await response.write(f"data: {data}\n\n".encode())
+                last, quiet = data, now
+            elif now - quiet > 20:  # keeps proxies from closing the line
+                await response.write(b": still here\n\n")
+                quiet = now
+            try:
+                async with asyncio.timeout(1.2):
+                    await server.closing.wait()
+            except TimeoutError:
+                pass
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    finally:
+        server.streams.discard(me)
+    return response
+
+
+async def submit(request: web.Request) -> web.Response:
+    app, data = app_of(request), await body(request)
+    parsed = await asyncio.to_thread(parse_batch, str(data.get("text") or ""), "", app.settings.max_batch_items)
+    if not parsed.items:
+        raise StoreError("No links found. Write one per line: Title: https://link")
+    quality = str(data.get("quality") or "720")
+    if quality not in QUALITIES:
+        raise StoreError("Unknown quality.")
+    owner = app.settings.owner_ids[0] if app.settings.owner_ids else 0
+    name = batch_name(str(data.get("name") or "")) if str(data.get("name") or "").strip() else time.strftime("Links %Y-%m-%d")
+    run = await app.scheduler.submit(owner, name, parsed.items, quality, bool(data.get("force")))
+    if app.client:
+        await app.announce(run, f"🚀 {run.total} file(s) queued from the dashboard…")
+    return ok(id=run.id, total=run.total, problems=parsed.problems[:20], duplicates=parsed.duplicates)
+
+
+async def cancel_run(request: web.Request) -> web.Response:
+    count = await app_of(request).scheduler.cancel_run(request.match_info["id"])
+    return ok(cancelled=count) if count else fail("That batch is not running.", 404)
+
+
+async def cancel_job(request: web.Request) -> web.Response:
+    done = await app_of(request).scheduler.cancel_job(request.match_info["id"])
+    return ok() if done else fail("That file is not in the queue any more.", 404)
+
+
+# ── the library ─────────────────────────────────────────────────────
+async def batches(request: web.Request) -> web.Response:
+    app = app_of(request)
+    offset, limit = number(request, "offset", 0, 0, 10**9), number(request, "limit", 30, 1, 100)
+    rows, total = await app.store.batches_page(request.query.get("q", "").strip(), offset, limit,
+                                               request.query.get("order", "name"))
+    return ok(batches=rows, total=total, offset=offset, limit=limit, totals=await app.store.totals())
+
+
+async def items(request: web.Request) -> web.Response:
+    app, batch_id = app_of(request), request.match_info["id"]
+    batch = await app.store.batch(batch_id)
+    if not batch:
+        return fail("That batch does not exist.", 404)
+    offset, limit = number(request, "offset", 0, 0, 10**9), number(request, "limit", 50, 1, 200)
+    rows, total = await app.store.items_page(batch_id, request.query.get("q", "").strip(), offset, limit)
+    return ok(batch=batch, items=rows, total=total, offset=offset, limit=limit)
+
+
+async def change_batch(request: web.Request) -> web.Response:
+    app, batch_id, data = app_of(request), request.match_info["id"], await body(request)
+    if not await app.store.batch(batch_id):
+        return fail("That batch does not exist.", 404)
+    if "name" in data:
+        await app.store.rename_batch(batch_id, str(data["name"]))
+    await app.store.update_batch(batch_id, locked=bool(data["locked"]) if "locked" in data else None,
+                                 note=str(data["note"]) if "note" in data else None)
+    return ok(batch=await app.store.batch(batch_id))
+
+
+async def delete_batch(request: web.Request) -> web.Response:
+    return ok(removed=await app_of(request).store.delete_batch(request.match_info["id"]))
+
+
+async def remove_items(request: web.Request) -> web.Response:
+    ids = (await body(request)).get("ids")
+    if not isinstance(ids, list) or not ids:
+        raise StoreError("Nothing is selected.")
+    if len(ids) > MAX_BULK:
+        raise StoreError(f"At most {MAX_BULK} at a time.")
+    return ok(removed=await app_of(request).store.remove_items(request.match_info["id"], [str(i) for i in ids]))
+
+
+async def export(request: web.Request) -> web.Response:
+    """The batch as a TXT file the bot can read again."""
+    app, batch_id = app_of(request), request.match_info["id"]
+    batch = await app.store.batch(batch_id)
+    if not batch:
+        return fail("That batch does not exist.", 404)
+    rows, offset = [], 0
+    while True:
+        page, _ = await app.store.items_page(batch_id, "", offset, 1000)
+        rows += [(r["title"], r["url"]) for r in page]
+        offset += len(page)
+        if len(page) < 1000:
+            break
+    name = safe_name(batch["name"], limit=80).encode("ascii", "ignore").decode().strip() or "batch"
+    return web.Response(text=dump_batch(rows), content_type="text/plain",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.txt"'})
+
+
+async def search(request: web.Request) -> web.Response:
+    app, text = app_of(request), request.query.get("q", "").strip()
+    found, (named, _) = await asyncio.gather(app.store.search(text, 12), app.store.batches_page(text, 0, 6))
+    return ok(files=found, batches=named if text else [])
+
+
+# ── failures and history ────────────────────────────────────────────
+async def failures(request: web.Request) -> web.Response:
+    app = app_of(request)
+    offset, limit = number(request, "offset", 0, 0, 10**9), number(request, "limit", 25, 1, 100)
+    rows, total = await app.store.failures_page(request.query.get("q", "").strip(), request.query.get("reason", ""),
+                                                offset, limit, request.query.get("open") == "1")
+    return ok(failures=rows, total=total, offset=offset, limit=limit, summary=await app.store.failure_summary())
+
+
+async def clear_failures(request: web.Request) -> web.Response:
+    return ok(removed=await app_of(request).store.clear_failures())
+
+
+async def retry(request: web.Request) -> web.Response:
+    app, data = app_of(request), await body(request)
+    ids = data.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > MAX_BULK:
+        raise StoreError("Nothing is selected.")
+    runs = await app.scheduler.retry(ids=[str(i) for i in ids])
+    for run in runs:
+        await app.announce(run, f"🔁 Retrying {run.total} file(s)…")
+    total = sum(run.total for run in runs)
+    return ok(queued=total) if total else fail("These were already retried.", 409)
+
+
+async def history(request: web.Request) -> web.Response:
+    return ok(events=await app_of(request).store.events(number(request, "limit", 200, 1, 1000),
+                                                        request.query.get("outcome", "")))
+
+
+# ── logs and system ─────────────────────────────────────────────────
+async def logs(request: web.Request) -> web.Response:
+    ring = app_of(request).logs.ring
+    return ok(entries=ring.since(number(request, "since", 0, 0, 10**12)), last=ring.seq)
+
+
+async def logs_download(request: web.Request) -> web.Response:
+    path = app_of(request).logs.path
+    text = await asyncio.to_thread(path.read_text, "utf-8", "replace")
+    return web.Response(text=mask(text), content_type="text/plain",
+                        headers={"Content-Disposition": 'attachment; filename="telebatch.log"'})
+
+
+async def system(request: web.Request) -> web.Response:
+    app, s = app_of(request), app_of(request).settings
+    info, totals, sync, last, users = await asyncio.gather(
+        app.system(), app.store.totals(), app.sync.status(), app.store.get("backup:last", {}), app.access.users())
+    return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last,
+              users=[{"id": uid, "note": note} for uid, note in users.items()],
+              sources=[src.name for src in app.sources.sources], cookies=bool(await app.store.get("secret:cookies")),
+              settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
+                        "ready_limit": s.ready_limit, "attempts": s.attempts, "split_mb": s.split_mb,
+                        "backup_hours": s.backup_hours, "auto_resume": s.auto_resume, "demo": s.demo})
+
+
+async def backup(request: web.Request) -> web.Response:
+    link, size = await app_of(request).backup()
+    return ok(link=link, size=size)
+
+
+async def add_user(request: web.Request) -> web.Response:
+    data = await body(request)
+    user_id = str(data.get("id") or "").strip()
+    if not user_id.isdigit():
+        raise StoreError("Give the numeric Telegram id.")
+    await app_of(request).access.allow(int(user_id), str(data.get("note") or ""))
+    return ok()
+
+
+async def remove_user(request: web.Request) -> web.Response:
+    app, user_id = app_of(request), request.match_info["id"]
+    if not user_id.isdigit() or not await app.access.deny(int(user_id)):
+        return fail("That user has no access.", 404)
+    return ok(cancelled=await app.scheduler.cancel_user(int(user_id)))
+
+
+def register(r: web.UrlDispatcher) -> None:
+    r.add_get("/api/status", status)
+    r.add_get("/api/stream", stream)
+    r.add_post("/api/submit", submit)
+    r.add_post("/api/runs/{id}/cancel", cancel_run)
+    r.add_post("/api/jobs/{id}/cancel", cancel_job)
+    r.add_get("/api/batches", batches)
+    r.add_patch("/api/batches/{id}", change_batch)
+    r.add_delete("/api/batches/{id}", delete_batch)
+    r.add_get("/api/batches/{id}/items", items)
+    r.add_delete("/api/batches/{id}/items", remove_items)
+    r.add_get("/api/batches/{id}/export", export)
+    r.add_get("/api/search", search)
+    r.add_get("/api/failures", failures)
+    r.add_delete("/api/failures", clear_failures)
+    r.add_post("/api/failures/retry", retry)
+    r.add_get("/api/history", history)
+    r.add_get("/api/logs", logs)
+    r.add_get("/api/logs/download", logs_download)
+    r.add_get("/api/system", system)
+    r.add_post("/api/backup", backup)
+    r.add_post("/api/users", add_user)
+    r.add_delete("/api/users/{id}", remove_user)

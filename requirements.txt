@@ -1,0 +1,9 @@
+aiohttp>=3.9,<4
+psutil>=5.9
+yt-dlp[default]
+# Telegram client (a maintained, API-compatible Pyrogram fork) and its fast crypto
+pyrotgfork>=2.0
+PyTgCrypto
+# Only used when MONGO_URI is set
+pymongo>=4.13,<5
+uvloop>=0.19; sys_platform != "win32"

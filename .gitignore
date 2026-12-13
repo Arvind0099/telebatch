@@ -1,0 +1,37 @@
+# secrets
+.env
+.env.*
+!.env.example
+cookies*.txt
+*.session
+*.session-journal
+
+# data
+/data/
+/demo-data/
+*.db
+*.db-wal
+*.db-shm
+*.db.gz
+*.log
+*.log.*
+
+# your own plugins stay yours (remove this line to commit them)
+/plugins/*.py
+!/plugins/_example.py
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# editors
+.idea/
+.vscode/
+.DS_Store

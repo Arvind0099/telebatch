@@ -1,0 +1,529 @@
+"""The heart of the bot: decides what runs when, and makes sure every job
+ends exactly once.
+
+Event-driven. There is no polling timer: whenever something changes (a batch
+arrives, a job ends, a cancel) `_wake` is set and the dispatcher fills the
+free slots. The dispatcher itself never awaits, so it can't be interrupted
+half-way and needs no locks.
+
+    submit → saved to the database → known files settled at once
+           → queued by lane and user → download slot → ready → upload slot
+
+Rules
+* `_settle` is the only way a job ends. It sets the outcome before its first
+  await; whoever comes second finds it set and does nothing.
+* Files already in the library never take a slot.
+* The same file asked for twice at the same time is fetched once.
+* Finished downloads waiting for upload are limited, so a fast source can't
+  fill the disk.
+* While stopping, nothing is settled: the queue in the database stays as it
+  is and the next start continues.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shutil
+import time
+from collections import Counter, OrderedDict, deque
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+import aiohttp
+
+from telebatch.config import Settings
+from telebatch.core.errors import JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
+from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
+from telebatch.db.store import Store
+from telebatch.sources import Fetched, FetchContext, Registry
+from telebatch.storage import Storage
+from telebatch.utils.aio import in_thread
+from telebatch.utils.masking import mask
+
+LOG = logging.getLogger("telebatch.scheduler")
+
+ADMIT_CHUNK = 400
+KEEP_FINISHED = 20
+
+
+class LaneQueue:
+    """Waiting jobs of one lane: one line per user, served in turn, so a
+    user who comes later doesn't wait behind somebody's 2,000 files."""
+
+    def __init__(self) -> None:
+        self._lines: OrderedDict[int, deque[Job]] = OrderedDict()
+
+    def push(self, job: Job, front: bool = False) -> None:
+        line = self._lines.setdefault(job.user_id, deque())
+        (line.appendleft if front else line.append)(job)
+
+    def pop(self) -> Job | None:
+        while self._lines:
+            user_id, line = next(iter(self._lines.items()))
+            while line and line[0].outcome is not None:  # cancelled while waiting
+                line.popleft()
+            if not line:
+                del self._lines[user_id]
+                continue
+            job = line.popleft()
+            self._lines.move_to_end(user_id)
+            if not line:
+                del self._lines[user_id]
+            return job
+        return None
+
+    def __len__(self) -> int:
+        return sum(len(line) for line in self._lines.values())
+
+
+class Scheduler:
+    def __init__(self, settings: Settings, store: Store, sources: Registry, storage: Storage,
+                 http: aiohttp.ClientSession,
+                 cookies: Callable[[Path], Awaitable[Path | None]] | None = None):
+        self.settings, self.store, self.sources, self.storage = settings, store, sources, storage
+        self._http, self._cookies = http, cookies
+        self.runs: dict[str, Run] = {}              # active batches
+        self.finished: deque[Run] = deque(maxlen=KEEP_FINISHED)
+        self.on_finished: list[Callable[[Run], Awaitable[None]]] = []
+
+        self._limits = {Lane.HEAVY: settings.heavy_slots, Lane.LIGHT: settings.light_slots}
+        self._waiting = {lane: LaneQueue() for lane in Lane}
+        self._downloading: dict[str, Job] = {}
+        self._uploading: dict[str, Job] = {}
+        self._ready: OrderedDict[int, deque[tuple[Job, Fetched, str]]] = OrderedDict()
+        self._ready_count = 0
+        self._active_files: dict[str, Job] = {}     # file_id → the job that fetches it
+        self._parked: dict[str, list[Job]] = {}     # file_id → jobs waiting for that one
+        self._released: list[Job] = []              # parked jobs whose file has arrived
+        self._tasks: dict[str, asyncio.Task] = {}   # job id → its running task
+        self._background: set[asyncio.Task] = set()
+        self._admitting: set[asyncio.Task] = set()
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self._loop_task: asyncio.Task | None = None
+
+    # ── life cycle ──────────────────────────────────────────────────
+    async def start(self) -> None:
+        await asyncio.to_thread(shutil.rmtree, self.settings.work_dir, True)  # leftovers of a crash
+        await asyncio.to_thread(self.settings.work_dir.mkdir, parents=True, exist_ok=True)
+        self._loop_task = asyncio.create_task(self._dispatch_loop(), name="dispatcher")
+
+    async def stop(self) -> None:
+        """Stop without losing anything: no outcome is recorded."""
+        if self._stopping:
+            return
+        self._stopping = True
+        running = [*self._tasks.values(), *self._admitting]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        # Uploads that were already accepted finish their database commit.
+        await asyncio.gather(*list(self._background), return_exceptions=True)
+        if self._loop_task:
+            self._loop_task.cancel()
+            await asyncio.gather(self._loop_task, return_exceptions=True)
+        await self.store.queue_release()
+        await asyncio.to_thread(shutil.rmtree, self.settings.work_dir, True)
+        LOG.info("Scheduler stopped; %d job(s) are saved for the next start",
+                 sum(run.open for run in self.runs.values()))
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    # ── adding work ─────────────────────────────────────────────────
+    def make_job(self, user_id: int, batch_id: str, batch_name: str, item: Item, quality: str, force: bool) -> Job:
+        source = self.sources.best(item.url)
+        return Job(user_id=user_id, batch_id=batch_id, batch_name=batch_name, position=item.position,
+                   title=item.title, url=item.url, quality=quality, force=force,
+                   file_id=source.file_id(item.url) if source else item.url,
+                   lane=source.lane(item.url) if source else Lane.HEAVY)
+
+    async def submit(self, user_id: int, name: str, items: list[Item], quality: str = "720",
+                     force: bool = False) -> Run:
+        batch_id = await self.store.batch_for(name)
+        jobs = [self.make_job(user_id, batch_id, name, item, quality, force) for item in items]
+        return await self._publish(user_id, batch_id, name, jobs, save=True)
+
+    async def resume(self) -> list[Run]:
+        """Continue what the last run left. Jobs that killed the process
+        too often are given up on."""
+        jobs, hopeless = await self.store.queue_load(self.settings.max_crashes)
+        for job in hopeless:
+            job.reason, job.stage = f"interrupted by {job.crashes} crashes in a row", "resume"
+            await self.store.job_failed(job)
+        grouped: dict[tuple[int, str], list[Job]] = {}
+        for job in jobs:
+            grouped.setdefault((job.user_id, job.batch_id), []).append(job)
+        runs = []
+        for (user_id, batch_id), group in grouped.items():
+            runs.append(await self._publish(user_id, batch_id, group[0].batch_name, group, save=False))
+        if jobs or hopeless:
+            LOG.info("Resumed %d job(s), gave up on %d", len(jobs), len(hopeless))
+        return runs
+
+    async def retry(self, user_id: int | None = None, ids: list[str] | None = None) -> list[Run]:
+        """Queue failed files again: all of a user's, or the given ones."""
+        grouped: dict[tuple[int, str, str], list[Job]] = {}
+        rows = await self.store.failed_jobs(user_id, ids)
+        for row in rows:
+            try:
+                job = Job.restore(user_id=row["user_id"], batch_id=row["batch_id"],
+                                  batch_name=row["batch_name"], payload=json.loads(row["payload"]))
+            except (ValueError, KeyError):
+                continue
+            grouped.setdefault((job.user_id, job.batch_id, job.batch_name), []).append(job)
+        runs = [await self._publish(uid, bid, name, jobs, save=True)
+                for (uid, bid, name), jobs in grouped.items()]
+        # Only now, when they are safely queued again.
+        await self.store.resolve_failures([row["id"] for row in rows])
+        return runs
+
+    async def _publish(self, user_id: int, batch_id: str, name: str, jobs: list[Job], save: bool) -> Run:
+        if self._stopping:
+            raise JobError("the bot is restarting; try again in a minute")
+        run = Run(user_id=user_id, batch_id=batch_id, name=name)
+        if save:
+            await self.store.queue_add(jobs)  # first on disk, then in memory
+        for job in jobs:
+            job.run = run
+            run.jobs[job.id] = job
+        self.runs[run.id] = run
+        task = self._spawn(self._admit(run, jobs))
+        self._admitting.add(task)
+        task.add_done_callback(self._admitting.discard)
+        return run
+
+    async def _admit(self, run: Run, jobs: list[Job]) -> None:
+        """Settle everything that is in the library already, queue the rest.
+        Chunk by chunk, so downloads start while a long list is checked."""
+        for i in range(0, len(jobs), ADMIT_CHUNK):
+            chunk = [j for j in jobs[i:i + ADMIT_CHUNK] if j.outcome is None]
+            try:
+                known = await self.store.known_files(j.file_id for j in chunk if not j.force)
+            except Exception:
+                LOG.exception("Library check failed; the files are checked again before downloading")
+                known = set()
+            if self._stopping:
+                return
+            existing = [j for j in chunk if j.file_id in known and not j.force and j.outcome is None]
+            for job in existing:
+                self._close(job, Outcome.EXISTING)
+            for job in chunk:
+                if job.outcome is None:
+                    self._waiting[job.lane].push(job)
+            self._wake.set()
+            if existing:
+                try:
+                    await self.store.jobs_existing(existing)
+                except Exception:
+                    LOG.exception("Could not record %d known files", len(existing))
+                self._recorded(existing)
+        self._finish_run(run)
+
+    # ── dispatching (no awaits in here) ─────────────────────────────
+    async def _dispatch_loop(self) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            try:
+                self._fill_uploads()
+                self._fill_downloads()
+            except Exception:
+                LOG.exception("Dispatcher error")
+                await asyncio.sleep(1)
+                self._wake.set()
+
+    def _fill_downloads(self) -> None:
+        busy = Counter(job.lane for job in self._downloading.values())
+        for lane, queue in self._waiting.items():
+            while busy[lane] < self._limits[lane] and not self._stopping:
+                if self._ready_count >= self.settings.ready_limit:
+                    return  # uploads are behind; every finished upload wakes us again
+                job = queue.pop()
+                if job is None:
+                    break
+                if job.file_id in self._active_files:
+                    self._parked.setdefault(job.file_id, []).append(job)
+                    continue
+                self._active_files[job.file_id] = job
+                job.state = State.DOWNLOADING
+                busy[lane] += 1
+                self._start(job, self._downloading, self._download_worker(job))
+
+    def _fill_uploads(self) -> None:
+        while len(self._uploading) < self.settings.upload_slots and self._ready and not self._stopping:
+            user_id, line = next(iter(self._ready.items()))
+            job, fetched, source = line.popleft()
+            self._ready.move_to_end(user_id)
+            if not line:
+                del self._ready[user_id]
+            self._ready_count -= 1
+            if job.outcome is not None:
+                continue
+            job.state, job.stage = State.UPLOADING, "upload"
+            self._start(job, self._uploading, self._upload_worker(job, fetched, source))
+
+    def _start(self, job: Job, slots: dict[str, Job], coro) -> None:
+        """Run a worker; it holds its slot exactly as long as its task lives."""
+        slots[job.id] = job
+        task = asyncio.create_task(coro, name=f"job-{job.position}")
+        self._tasks[job.id] = task
+
+        def done(finished: asyncio.Task) -> None:
+            # Runs even when the task was cancelled before its first step.
+            if self._tasks.get(job.id) is finished:
+                del self._tasks[job.id]
+            slots.pop(job.id, None)
+            if not finished.cancelled() and finished.exception():
+                LOG.error("Job task crashed", exc_info=finished.exception())
+            self._wake.set()
+        task.add_done_callback(done)
+
+    # ── workers ─────────────────────────────────────────────────────
+    def _work_dir(self, job: Job) -> Path:
+        return self.settings.work_dir / job.id
+
+    async def _download_worker(self, job: Job) -> None:
+        try:
+            # A last look: another batch may have stored it meanwhile.
+            if not job.force and job.file_id in await self.store.known_files([job.file_id]):
+                await self._settle(job, Outcome.EXISTING)
+                return
+            await self.store.queue_running(job)
+            fetched, source = await self._fetch(job)
+            job.state = State.READY
+            job.progress.start("Waiting for upload")
+            self._ready.setdefault(job.user_id, deque()).append((job, fetched, source))
+            self._ready_count += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if not isinstance(e, JobError):
+                LOG.exception("Unexpected error while fetching %s", job.title)
+            await self._fail(job, e)
+
+    async def _fetch(self, job: Job) -> tuple[Fetched, str]:
+        candidates = self.sources.candidates(job.url)
+        if not candidates:
+            raise PermanentError("no source can handle this link")
+        last: BaseException = PermanentError("no source can handle this link")
+        for source in candidates:
+            for attempt in range(1, self.settings.attempts + 1):
+                work_dir = self._work_dir(job)
+                await in_thread(_fresh_dir, work_dir)
+                context = FetchContext(job, work_dir, self.settings, self._http,
+                                       await self._cookies(work_dir) if self._cookies else None)
+                try:
+                    async with asyncio.timeout(self.settings.job_timeout + 60):
+                        fetched = await source.fetch(context)
+                    if not fetched.path.is_file() or not fetched.path.stat().st_size:
+                        raise JobError("finished, but produced no file", "", job.command)
+                    return fetched, source.name
+                except UnsupportedURL as e:
+                    last = e
+                    break  # the next source may know it
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    last = e
+                    if is_permanent(e) or attempt == self.settings.attempts:
+                        # A generic source failing is no reason to try the
+                        # last-resort one: its answer would be less useful.
+                        raise
+                    wait = backoff(attempt)
+                    LOG.info("%s: %s — retrying in %.0fs", job.title, describe(e), wait)
+                    job.progress.start("Retrying")
+                    await asyncio.sleep(wait)
+        raise last
+
+    async def _upload_worker(self, job: Job, fetched: Fetched, source: str) -> None:
+        try:
+            parts = await self.storage.upload(job, fetched, self._work_dir(job))
+            if not parts:
+                raise JobError("nothing was uploaded")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if not isinstance(e, JobError):
+                LOG.exception("Unexpected error while uploading %s", job.title)
+            await self._fail(job, e)
+            return
+        # The file IS in the channel now. Close the job before anything else
+        # can happen, and record it even if a cancel or shutdown arrives.
+        if self._close(job, Outcome.UPLOADED):
+            await asyncio.shield(self._spawn(self._record_upload(job, parts, fetched.kind, source)))
+
+    # ── ending a job ────────────────────────────────────────────────
+    def _close(self, job: Job, outcome: Outcome, reason: str = "") -> bool:
+        """The synchronous half: exactly one caller gets True per job."""
+        if job.outcome is not None:
+            return False
+        job.outcome, job.state = outcome, State.DONE
+        if reason:
+            job.reason = reason
+        if job.run:
+            job.run.jobs.pop(job.id, None)
+            job.run.counts[outcome] += 1
+            job.run.recording += 1
+        if outcome is not Outcome.UPLOADED:
+            self._free_file(job)  # an upload keeps its claim until it is recorded
+        LOG.info("[%s] %s. %s (%s)%s", outcome.value, job.position, job.title, job.batch_name,
+                 f" — {job.reason}" if job.reason else "")
+        self._wake.set()
+        return True
+
+    def _free_file(self, job: Job) -> None:
+        """Nobody is fetching this file any more. Others that waited for it
+        are settled without a slot if it made it, or try themselves."""
+        if self._active_files.get(job.file_id) is not job:
+            return
+        del self._active_files[job.file_id]
+        arrived = job.outcome in (Outcome.UPLOADED, Outcome.EXISTING)
+        for waiting in reversed(self._parked.pop(job.file_id, [])):
+            if waiting.outcome is not None:
+                continue
+            if arrived and not waiting.force:
+                self._released.append(waiting)
+            else:
+                self._waiting[waiting.lane].push(waiting, front=True)
+        self._wake.set()
+
+    async def _settle(self, job: Job, outcome: Outcome, reason: str = "") -> None:
+        if self._stopping or not self._close(job, outcome, reason):
+            return
+        try:
+            if outcome is Outcome.EXISTING:
+                await self.store.jobs_existing([job])
+            elif outcome is Outcome.FAILED:
+                await self.store.job_failed(job)
+            elif outcome is Outcome.CANCELLED:
+                await self.store.jobs_cancelled([job])
+        except Exception:
+            LOG.exception("Could not record the outcome of %s", job.title)
+        await self._release()
+        await self._clean(job)
+        self._recorded([job])
+
+    async def _release(self) -> None:
+        """Settle jobs whose file another job has just brought in."""
+        jobs, self._released = self._released, []
+        if self._stopping or not jobs:
+            return
+        closed = [job for job in jobs if self._close(job, Outcome.EXISTING)]
+        try:
+            await self.store.jobs_existing(closed)
+        except Exception:
+            LOG.exception("Could not record %d known files", len(closed))
+        self._recorded(closed)
+
+    async def _record_upload(self, job: Job, parts: list[Part], kind: str, source: str) -> None:
+        for attempt in range(1, 4):
+            try:
+                await self.store.job_uploaded(job, parts, kind, source)
+                break
+            except Exception:
+                LOG.exception("Could not record the upload of %s (attempt %d)", job.title, attempt)
+                await asyncio.sleep(attempt)
+        self._free_file(job)
+        await self._release()
+        await self._clean(job)
+        self._recorded([job])
+
+    async def _fail(self, job: Job, error: BaseException) -> None:
+        if isinstance(error, JobError):
+            job.detail, job.command = mask(error.detail), error.command or job.command
+        else:
+            job.detail = mask(f"{type(error).__name__}: {error}")
+        # Shielded: a cancel in the middle must not leave it half recorded.
+        await asyncio.shield(self._spawn(self._settle(job, Outcome.FAILED, mask(describe(error)))))
+
+    async def _clean(self, job: Job) -> None:
+        await asyncio.to_thread(_remove_dir, self._work_dir(job))
+
+    def _recorded(self, jobs: list[Job]) -> None:
+        """These are written down; batches they complete are over."""
+        runs = {}
+        for job in jobs:
+            if job.run:
+                job.run.recording -= 1
+                runs[job.run.id] = job.run
+        for run in runs.values():
+            self._finish_run(run)
+
+    def _finish_run(self, run: Run) -> None:
+        if run.open or run.recording or run.id not in self.runs or self._stopping:
+            return
+        run.finished = time.time()
+        del self.runs[run.id]
+        self.finished.append(run)
+        LOG.info("Batch finished: %s (%s)", run.name,
+                 ", ".join(f"{n} {o.value}" for o, n in run.counts.items()) or "nothing to do")
+        for callback in self.on_finished:
+            self._spawn(self._notify(callback, run))
+
+    @staticmethod
+    async def _notify(callback, run: Run) -> None:
+        try:
+            await callback(run)
+        except Exception:
+            LOG.exception("Batch callback failed")
+
+    # ── cancelling ──────────────────────────────────────────────────
+    async def cancel_run(self, run_id: str) -> int:
+        run = self.runs.get(run_id)
+        return await self._cancel(list(run.jobs.values())) if run else 0
+
+    async def cancel_user(self, user_id: int) -> int:
+        jobs = [j for run in self.runs.values() if run.user_id == user_id for j in run.jobs.values()]
+        return await self._cancel(jobs)
+
+    async def cancel_job(self, job_id: str) -> bool:
+        for run in self.runs.values():
+            if job_id in run.jobs:
+                return await self._cancel([run.jobs[job_id]]) == 1
+        return False
+
+    async def _cancel(self, jobs: list[Job]) -> int:
+        """Decide first (synchronously), then stop the work, then clean up.
+        An upload Telegram has already accepted stays uploaded."""
+        started = {job.id for job in jobs if job.state is not State.QUEUED}
+        closed = [job for job in jobs if self._close(job, Outcome.CANCELLED, "cancelled")]
+        tasks = [self._tasks[j.id] for j in closed if j.id in self._tasks]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if closed:
+            await self.store.jobs_cancelled(closed)
+            await asyncio.gather(*(self._clean(j) for j in closed if j.id in started))
+        self._recorded(closed)
+        return len(closed)
+
+    # ── looking in ──────────────────────────────────────────────────
+    def slots(self) -> dict:
+        busy = Counter(job.lane for job in self._downloading.values())
+        out = {lane.value: {"busy": busy[lane], "limit": limit, "waiting": len(self._waiting[lane])}
+               for lane, limit in self._limits.items()}
+        out["upload"] = {"busy": len(self._uploading), "limit": self.settings.upload_slots,
+                         "waiting": self._ready_count}
+        return out
+
+    def runs_of(self, user_id: int) -> list[Run]:
+        return [run for run in self.runs.values() if run.user_id == user_id]
+
+
+def _remove_dir(path: Path) -> None:
+    """Virus scanners (Windows) can hold a file open for a moment."""
+    for pause in (0, 0.05, 0.2, 1.0):
+        time.sleep(pause)  # in a worker thread
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+
+
+def _fresh_dir(path: Path) -> None:
+    _remove_dir(path)
+    path.mkdir(parents=True, exist_ok=True)

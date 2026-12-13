@@ -1,0 +1,281 @@
+"""The whole bot in demo mode, driven through its real web server."""
+import asyncio
+import json
+import logging
+import re
+from dataclasses import replace
+
+import aiohttp
+from aiohttp import web
+
+from telebatch.app import App
+from telebatch.config import Settings
+from telebatch.web.security import ATTEMPTS, Sessions, same
+from tests.helpers import CoreTest
+
+PASSWORD = "correct horse"
+
+
+class WebTest(CoreTest):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.handlers = logging.getLogger().handlers[:]
+        files = web.Application()
+        files.router.add_get("/{name:.*}", self.serve)
+        self.file_runner = web.AppRunner(files)
+        await self.file_runner.setup()
+        await web.TCPSite(self.file_runner, "127.0.0.1", 0, shutdown_timeout=0.1).start()
+        self.files = f"http://127.0.0.1:{self.file_runner.addresses[0][1]}"
+        self.gate = asyncio.Event()
+        self.gate.set()
+        await self.boot()
+
+    async def boot(self, **changes):
+        settings = replace(Settings.from_env({}, demo=True), data_dir=self.folder / "data", port=0, host="127.0.0.1",
+                           plugins_dir=self.folder / "none", admin_password=PASSWORD, attempts=1, log_level="WARNING", **changes)
+        self.app = App(settings)
+        await self.app.start()
+        self.base = f"http://127.0.0.1:{self.app.web.port}"
+        self.http = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+
+    async def shutdown(self):
+        await self.http.close()
+        await self.app.stop()
+        logging.getLogger().handlers[:] = self.handlers
+
+    async def asyncTearDown(self):
+        await self.shutdown()
+        await self.file_runner.cleanup()
+
+    async def serve(self, request):
+        await self.gate.wait()
+        if "missing" in request.path:
+            return web.Response(status=404)
+        return web.Response(body=b"%PDF " + request.path.encode() * 50, content_type="application/pdf")
+
+    async def call(self, method, path, body=None, header=True, status=200):
+        async with self.http.request(method, self.base + path, json=body, allow_redirects=False,
+                                     headers={"X-Requested-With": "telebatch"} if header else {}) as r:
+            self.assertEqual(r.status, status, f"{method} {path}: {await r.text()}")
+            self.assertEqual(r.headers["X-Frame-Options"], "DENY")
+            return await r.json() if r.content_type == "application/json" else await r.text()
+
+    async def login(self):
+        async with self.http.post(self.base + "/login", data={"user": "admin", "password": PASSWORD}) as r:
+            self.assertEqual(r.status, 200)
+            cookie = r.headers["Set-Cookie"]
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Lax", cookie)
+
+    async def submit(self, name, *files, **extra):
+        text = "\n".join(f"{f}: {self.files}/{f}" for f in files)
+        return await self.call("POST", "/api/submit", {"name": name, "text": text, **extra})
+
+    async def quiet(self):
+        await self.wait_for(lambda: not self.app.scheduler.runs and not self.app.scheduler._background, 20)
+
+    # ── access ──────────────────────────────────────────────────────
+    async def test_everything_needs_a_sign_in(self):
+        self.assertEqual((await self.call("GET", "/health"))["status"], "ok")
+        for page in ("/", "/queue", "/library", "/system"):
+            await self.call("GET", page, status=302)
+        routes = [(r.method, re.sub(r"{\w+}", "x", r.resource.canonical)) for r in self.app.web._runner.app.router.routes()
+                  if r.resource and r.resource.canonical.startswith("/api/") and r.method != "HEAD"]
+        self.assertGreater(len(routes), 18)
+        for method, path in routes:
+            self.assertFalse((await self.call(method, path, status=401))["ok"], path)
+        await self.login()
+        for method, path in routes:
+            if method not in ("GET", "HEAD"):
+                await self.call(method, path, header=False, status=403)
+        await self.call("POST", "/logout")
+        await self.call("GET", "/api/status", status=401)
+
+    async def test_forged_and_expired_cookies(self):
+        sessions = Sessions(self.app.settings)
+        good = sessions.create()
+        expiry, signature = good.split(".")
+        self.assertTrue(sessions.valid(good))
+        for bad in (None, "", ".", "abc", f"{int(expiry) + 1}.{signature}", f"1.{sessions._sign(1)}", f"{expiry}.",
+                    "٣.x", f"{expiry}.é"):
+            self.assertFalse(sessions.valid(bad), bad)
+        self.assertFalse(Sessions(replace(self.app.settings, admin_password="another one")).valid(good))
+        self.assertTrue(same("a", "a"))
+        self.assertFalse(same("", "") or same("x", "") or same("a", "b"))
+
+    async def test_brute_force_is_stopped(self):
+        async def attempt(password):
+            async with self.http.post(self.base + "/login", data={"user": "admin", "password": password}) as r:
+                return r.status
+        results = [await attempt("wrong") for _ in range(ATTEMPTS)]
+        self.assertEqual(set(results), {403})
+        self.assertEqual(await attempt(PASSWORD), 429)
+
+    async def test_no_password_means_no_dashboard(self):
+        await self.shutdown()
+        await self.boot(auto_resume=False)
+        self.app.web.sessions  # exists
+        await self.shutdown()
+        settings = replace(self.app.settings, admin_password="")
+        self.app = App(settings)
+        await self.app.start()
+        self.base = f"http://127.0.0.1:{self.app.web.port}"
+        self.http = aiohttp.ClientSession()
+        async with self.http.get(self.base + "/health") as r:
+            self.assertEqual(r.status, 200)
+        for path in ("/login", "/queue", "/api/status", "/static/app.css"):
+            async with self.http.get(self.base + path, allow_redirects=False) as r:
+                self.assertIn(r.status, (302, 401, 404), path)
+                self.assertNotIn("telebatch", (await r.text()).lower()[:200] if r.status == 200 else "")
+
+    async def test_pages_and_assets(self):
+        await self.login()
+        html = await self.call("GET", "/queue")
+        for asset in re.findall(r'(?:src|href)="(/static/[^"]+)"', html):
+            async with self.http.get(self.base + asset) as r:
+                self.assertEqual(r.status, 200, asset)
+                self.assertTrue("immutable" in r.headers["Cache-Control"] or "icon" in asset)
+        self.assertNotIn("{{", html)
+        async with self.http.get(self.base + "/static/js/core.js") as r:
+            self.assertEqual(r.headers["Cache-Control"], "no-cache")
+        async with self.http.get(self.base + "/static/../server.py") as r:
+            self.assertEqual(r.status, 404)
+        async with self.http.get(self.base + "/static/%2e%2e/server.py") as r:
+            self.assertIn(r.status, (403, 404))
+
+    # ── work ────────────────────────────────────────────────────────
+    async def test_submit_to_library(self):
+        await self.login()
+        r = await self.submit("My batch", "a.pdf", "b.pdf", "missing.pdf")
+        self.assertEqual(r["total"], 3)
+        await self.quiet()
+        page = await self.call("GET", "/api/batches")
+        self.assertEqual((page["total"], page["batches"][0]["items"], page["totals"]["items"]), (1, 2, 2))
+        batch_id = page["batches"][0]["id"]
+        items = await self.call("GET", f"/api/batches/{batch_id}/items?limit=1&offset=1")
+        self.assertEqual((items["total"], items["items"][0]["title"]), (2, "b.pdf"))
+        self.assertEqual((await self.call("GET", "/api/search?q=a.pdf"))["files"][0]["batch_name"], "My batch")
+        self.assertEqual(await self.call("GET", f"/api/batches/{batch_id}/export"),
+                         f"a.pdf: {self.files}/a.pdf\nb.pdf: {self.files}/b.pdf\n")
+        failed = await self.call("GET", "/api/failures")
+        self.assertIn("404", failed["failures"][0]["reason"])
+        self.assertEqual((await self.call("POST", "/api/failures/retry", {"ids": [failed["failures"][0]["id"]]}))["queued"], 1)
+        await self.quiet()
+        await self.call("POST", "/api/failures/retry", {"ids": [failed["failures"][0]["id"]]}, status=409)
+        await self.call("POST", "/api/failures/retry", {"ids": []}, status=400)
+        outcomes = [e["outcome"] for e in (await self.call("GET", "/api/history"))["events"]]
+        self.assertEqual(sorted(outcomes), ["failed", "failed", "uploaded", "uploaded"])
+        # again: everything is known
+        await self.submit("My batch", "a.pdf", "b.pdf")
+        await self.quiet()
+        status = await self.call("GET", "/api/status")
+        self.assertEqual(status["finished"][0]["counts"], {"existing": 2})
+
+    async def test_library_changes(self):
+        await self.login()
+        await self.submit("One", "a.pdf", "b.pdf", "c.pdf")
+        await self.submit("Two", "a.pdf")
+        await self.quiet()
+        by_name = {b["name"]: b["id"] for b in (await self.call("GET", "/api/batches"))["batches"]}
+        one = by_name["One"]
+        r = await self.call("PATCH", f"/api/batches/{one}", {"name": "Uno", "note": "<b>hi</b>", "locked": True})
+        self.assertEqual((r["batch"]["name"], r["batch"]["note"], r["batch"]["locked"]), ("Uno", "<b>hi</b>", 1))
+        self.assertIn("exists", (await self.call("PATCH", f"/api/batches/{one}", {"name": "two"}, status=400))["error"])
+        self.assertIn("locked", (await self.call("POST", "/api/submit", {"name": "Uno", "text": "https://a/b"}, status=400))["error"])
+        await self.call("PATCH", "/api/batches/nope", {"name": "x"}, status=404)
+        ids = [i["file_id"] for i in (await self.call("GET", f"/api/batches/{one}/items"))["items"]]
+        self.assertEqual((await self.call("DELETE", f"/api/batches/{one}/items", {"ids": ids[:2]}))["removed"], 2)
+        self.assertEqual(await self.app.store.known_files(ids), {ids[0], ids[2]}, "a.pdf is still in Two")
+        self.assertEqual((await self.call("DELETE", f"/api/batches/{one}"))["removed"], 1)
+        self.assertEqual((await self.call("GET", "/api/batches"))["total"], 1)
+        await self.call("GET", f"/api/batches/{one}/items", status=404)
+
+    async def test_cancel_from_the_dashboard(self):
+        await self.login()
+        self.gate.clear()
+        run = await self.submit("Slow", *[f"f{i}.pdf" for i in range(30)])
+        await self.wait_for(lambda: self.app.scheduler._downloading)
+        status = await self.call("GET", "/api/status")
+        self.assertEqual(status["slots"]["light"]["busy"], 4)
+        job = status["runs"][0]["jobs"][0]
+        await self.call("POST", f"/api/jobs/{job['id']}/cancel")
+        await self.call("POST", f"/api/jobs/{job['id']}/cancel", status=404)
+        self.assertEqual((await self.call("POST", f"/api/runs/{run['id']}/cancel"))["cancelled"], 29)
+        await self.call("POST", f"/api/runs/{run['id']}/cancel", status=404)
+        await self.quiet()
+
+    async def test_live_stream(self):
+        await self.login()
+        async with self.http.get(self.base + "/api/stream") as r:
+            self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+
+            async def event():
+                async with asyncio.timeout(8):
+                    while True:
+                        line = (await r.content.readline()).decode()
+                        if line.startswith("data: "):
+                            return json.loads(line[6:])
+            self.assertEqual((await event())["runs"], [])
+            self.gate.clear()
+            await self.submit("Live", "x.pdf")
+            for _ in range(6):
+                data = await event()
+                if data["runs"]:
+                    break
+            self.assertEqual(data["runs"][0]["name"], "Live")
+            self.assertEqual(len(self.app.web.streams), 1)
+            self.gate.set()
+        await self.wait_for(lambda: not self.app.web.streams)
+
+    async def test_stopping_is_quick_with_open_streams(self):
+        await self.login()
+        response = await self.http.get(self.base + "/api/stream")
+        await response.content.readline()
+        async with asyncio.timeout(8):
+            await self.app.stop()
+        response.close()
+        await self.boot()  # for tearDown
+
+    async def test_restart_in_the_middle(self):
+        await self.login()
+        self.gate.clear()
+        await self.submit("Interrupted", *[f"r{i}.pdf" for i in range(12)])
+        await self.wait_for(lambda: len(self.app.scheduler._downloading) == 4)
+        await self.shutdown()
+        self.gate.set()
+        await self.boot()
+        await self.wait_for(lambda: self.app.scheduler.finished, 20)
+        self.assertEqual((await self.app.store.totals())["items"], 12)
+        self.assertEqual((await self.app.store.failure_summary())["total"], 0)
+
+    async def test_system_users_logs_backup(self):
+        await self.login()
+        logging.getLogger("telebatch.test").warning("hello %s", PASSWORD)
+        await asyncio.sleep(0.2)
+        logs = await self.call("GET", "/api/logs?since=0")
+        text = json.dumps(logs)
+        self.assertIn("hello", text)
+        self.assertNotIn(PASSWORD, text)
+        self.assertEqual((await self.call("GET", f"/api/logs?since={logs['last']}"))["entries"], [])
+        self.assertIn("hello", await self.call("GET", "/api/logs/download"))
+        await self.call("POST", "/api/users", {"id": "42", "note": "Anna"})
+        await self.call("POST", "/api/users", {"id": "x"}, status=400)
+        await self.submit("B", "a.pdf")
+        await self.quiet()
+        self.assertGreater((await self.call("POST", "/api/backup"))["size"], 100)
+        system = await self.call("GET", "/api/system")
+        self.assertEqual(system["users"], [{"id": "42", "note": "Anna"}])
+        self.assertEqual(system["backup"]["items"], 1)
+        self.assertNotIn(PASSWORD, json.dumps(system))
+        await self.call("DELETE", "/api/users/42")
+        await self.call("DELETE", "/api/users/42", status=404)
+
+    async def test_odd_input(self):
+        await self.login()
+        for body in ({}, {"text": "no links"}, {"text": "a: https://x/y", "quality": "9999"}):
+            self.assertFalse((await self.call("POST", "/api/submit", body, status=400))["ok"])
+        await self.call("GET", "/api/batches?offset=-5&limit=abc&order=x%27;drop")
+        await self.call("GET", "/api/failures?q=%25&reason='")
+        await self.call("GET", "/api/nope", status=404)
+        async with self.http.post(self.base + "/api/submit", data=b"{not json", headers={"X-Requested-With": "telebatch"}) as r:
+            self.assertEqual(r.status, 400)

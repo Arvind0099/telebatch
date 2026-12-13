@@ -1,0 +1,162 @@
+"""The SQLite schema, its triggers and its migrations.
+
+Two things are done by triggers so that no code path can forget them:
+
+* `batch_stats`  one summary row per batch. Lists and totals read this table
+                 only, so they stay instant with millions of entries.
+* `outbox`       every change to a synced table leaves a note here. The sync
+                 engine reads the notes and copies the rows to MongoDB.
+"""
+from __future__ import annotations
+
+import sqlite3
+
+# Synced tables and their columns. `id` is always the primary key and
+# `updated_at` decides which version of a row is newer.
+SYNCED: dict[str, tuple[str, ...]] = {
+    "files": ("id", "url", "title", "kind", "source", "quality", "size", "parts",
+              "created_at", "updated_at", "deleted"),
+    "batches": ("id", "name", "locked", "note", "created_at", "updated_at", "deleted"),
+    "batch_items": ("id", "batch_id", "file_id", "position", "title", "updated_at", "deleted"),
+    "queue": ("id", "user_id", "batch_id", "batch_name", "position", "payload", "state",
+              "crashes", "updated_at"),
+    "failures": ("id", "ts", "user_id", "batch_id", "batch_name", "title", "url", "stage",
+                 "reason", "detail", "command", "payload", "resolved", "updated_at"),
+    "kv": ("id", "value", "updated_at", "deleted"),
+}
+
+# The library: what a backup carries and what two databases can merge.
+LIBRARY = ("files", "batches", "batch_items", "failures", "kv")
+
+_V1 = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta VALUES ('mute', '1'), ('needs_full_push', '1');
+
+CREATE TABLE files (
+    id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'document', source TEXT NOT NULL DEFAULT '',
+    quality TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+    parts TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX files_created ON files(created_at);
+
+CREATE TABLE batches (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX batches_name ON batches(name COLLATE NOCASE);
+
+CREATE TABLE batch_items (
+    id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, file_id TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX items_batch ON batch_items(batch_id, deleted, position);
+CREATE INDEX items_file ON batch_items(file_id);
+
+CREATE TABLE batch_stats (batch_id TEXT PRIMARY KEY, items INTEGER NOT NULL DEFAULT 0);
+
+CREATE TABLE queue (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, batch_id TEXT NOT NULL,
+    batch_name TEXT NOT NULL, position INTEGER NOT NULL, payload TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued', crashes INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL);
+CREATE INDEX queue_order ON queue(user_id, batch_id, position);
+
+CREATE TABLE failures (
+    id TEXT PRIMARY KEY, ts REAL NOT NULL, user_id INTEGER NOT NULL DEFAULT 0,
+    batch_id TEXT NOT NULL DEFAULT '', batch_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '{}',
+    resolved INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+CREATE INDEX failures_ts ON failures(ts);
+CREATE INDEX failures_user ON failures(user_id, resolved);
+
+CREATE TABLE kv (
+    id TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0);
+
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, user_id INTEGER NOT NULL DEFAULT 0,
+    batch_name TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '');
+
+CREATE TABLE outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, id TEXT NOT NULL,
+    UNIQUE (tbl, id));
+
+CREATE TRIGGER items_ins AFTER INSERT ON batch_items BEGIN
+    INSERT INTO batch_stats (batch_id) SELECT NEW.batch_id
+        WHERE NOT EXISTS (SELECT 1 FROM batch_stats WHERE batch_id = NEW.batch_id);
+    UPDATE batch_stats SET items = items + (NEW.deleted = 0) WHERE batch_id = NEW.batch_id;
+END;
+CREATE TRIGGER items_upd AFTER UPDATE ON batch_items
+    WHEN OLD.deleted != NEW.deleted OR OLD.batch_id != NEW.batch_id BEGIN
+    UPDATE batch_stats SET items = items - (OLD.deleted = 0) WHERE batch_id = OLD.batch_id;
+    INSERT INTO batch_stats (batch_id) SELECT NEW.batch_id
+        WHERE NOT EXISTS (SELECT 1 FROM batch_stats WHERE batch_id = NEW.batch_id);
+    UPDATE batch_stats SET items = items + (NEW.deleted = 0) WHERE batch_id = NEW.batch_id;
+END;
+CREATE TRIGGER items_del AFTER DELETE ON batch_items BEGIN
+    UPDATE batch_stats SET items = items - (OLD.deleted = 0) WHERE batch_id = OLD.batch_id;
+END;
+"""
+
+
+def _outbox_triggers() -> str:
+    # DELETE + INSERT instead of INSERT OR REPLACE: inside a trigger the
+    # conflict policy of the outer statement would win.
+    out = []
+    for table in SYNCED:
+        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+            out.append(f"""
+CREATE TRIGGER outbox_{table}_{event.lower()} AFTER {event} ON {table}
+    WHEN (SELECT value FROM meta WHERE key = 'mute') = '0' BEGIN
+    DELETE FROM outbox WHERE tbl = '{table}' AND id = {row}.id;
+    INSERT INTO outbox (tbl, id) VALUES ('{table}', {row}.id);
+END;""")
+    return "\n".join(out)
+
+
+# Full-text search over item titles. Marks (Mn/Mc) count as letters, or words
+# in Indic scripts would be cut at every vowel sign.
+_V1_FTS = """
+CREATE VIRTUAL TABLE items_fts USING fts5(
+    title, content='batch_items', content_rowid='rowid',
+    tokenize="unicode61 categories 'L* N* Co Mn Mc'");
+CREATE TRIGGER fts_ins AFTER INSERT ON batch_items BEGIN
+    INSERT INTO items_fts (rowid, title) VALUES (NEW.rowid, NEW.title);
+END;
+CREATE TRIGGER fts_del AFTER DELETE ON batch_items BEGIN
+    INSERT INTO items_fts (items_fts, rowid, title) VALUES ('delete', OLD.rowid, OLD.title);
+END;
+CREATE TRIGGER fts_upd AFTER UPDATE OF title ON batch_items WHEN OLD.title != NEW.title BEGIN
+    INSERT INTO items_fts (items_fts, rowid, title) VALUES ('delete', OLD.rowid, OLD.title);
+    INSERT INTO items_fts (rowid, title) VALUES (NEW.rowid, NEW.title);
+END;
+"""
+
+MIGRATIONS: list[str] = [_V1 + _outbox_triggers()]
+# To change the schema later: append a script here. Never edit an old one.
+
+
+def has_fts(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'items_fts'").fetchone() is not None
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    """Bring the database to the newest version, one transaction per step."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > len(MIGRATIONS):
+        raise RuntimeError(f"The database was made by a newer TeleBatch (schema {version}, "
+                           f"this build knows {len(MIGRATIONS)}). Update the bot.")
+    for number, script in enumerate(MIGRATIONS[version:], start=version + 1):
+        conn.executescript(f"BEGIN IMMEDIATE;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;")
+    if not has_fts(conn):
+        try:
+            conn.executescript(f"BEGIN IMMEDIATE;\n{_V1_FTS}\n"
+                               "INSERT INTO items_fts (items_fts) VALUES ('rebuild');\nCOMMIT;")
+        except sqlite3.OperationalError:  # SQLite built without FTS5: search falls back to LIKE
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+    return len(MIGRATIONS)
