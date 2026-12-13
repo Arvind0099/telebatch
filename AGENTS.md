@@ -46,6 +46,12 @@ changing the scheduler or the database. Run `python -m pytest` and `python -m ru
   only the session. API keys: only their SHA-256 is stored; the key appears in exactly one
   answer and never in a log, message or backup. API batch counts live in `store._event`
   (`_count_api`); a new way of recording an outcome must count through it too.
+- Missing HLS pieces (`utils/hlsgaps.py`, `sources/ytdlp.py`): looked for only after a run
+  stopped at a 404/410 piece; only 404/410 is "gone"; the copy gets explicit IVs after a
+  gap; `--enable-file-urls` only for that checked copy, run in a fresh `gapfree/` folder;
+  the look-up sends the variables' headers (`ctx.headers_for`), the second run the same
+  header config. `MISSING_PIECES_MAX_PERCENT` is live: read it when it is used.
+  `python -m pytest tests/test_hlsgaps.py` (needs ffmpeg).
 - Times are stored as Unix seconds (UTC) and the JSON API sends numbers. Text for people
   goes through `utils/clock.py` (`clock.stamp(ts)`, `clock.fmt(ts, pattern)`) or, in the
   browser, `when()` / `clockTime()` / `fullTime()` from `core.js`. Never `time.strftime`,

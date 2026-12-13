@@ -29,7 +29,8 @@ telebatch/
     apitables.py   the API's two tables: keys (hashed) and sent batches
   bot/             commands, buttons, the live card, /control
   web/             dashboard: server, API, static files; apiv1.py + apikeys.py: the key-only API
-  utils/           processes, network guard, caches, masking, text, clock (TIMEZONE)
+  utils/           processes, network guard, caches, masking, text, clock (TIMEZONE),
+                   hlsgaps (HLS pieces a server no longer has)
 ```
 
 ## The life of a file
@@ -115,6 +116,12 @@ them before `sync.ready`.
 | A refused site's links wait in `_held`, put there before any await; the wait ends by its own `call_later` timer (cancelled on stop) or a download of that site that works | the dispatcher has no polling timer, and must not hand the job out again at once |
 | "cookies are no longer valid" is matched before "Sign in to confirm" and the plain 403; it marks only the jar generation that run got | YouTube prints both when it rejects a jar that was sent; a run with an old jar must not mark a new one |
 | Every job gets its own copy of the cookie jar | yt-dlp writes the jar back when it ends; a shared file is corrupted |
+| Missing HLS pieces are left out of a copy of the playlist, never skipped by the tool | yt-dlp with parallel pieces fails at a gap, or fills it with the previous piece's data |
+| Missing pieces are looked for only after a download stopped at one | a check up front costs every video thousands of slow requests, for a rare case |
+| Only 404/410 means a piece is gone | a 403 (expired signature) or a slow CDN must not cut healthy pieces out |
+| After a left-out piece, every AES-128 piece gets its original IV | without an IV attribute the IV is the sequence number, and every later number moved |
+| `--enable-file-urls` only for our own copy, whose every address was checked | a remote playlist could name a local file, which would then be uploaded |
+| A second run starts in a fresh folder | tools resume pieces by number, and the numbers belong to the old playlist |
 
 ## Stopping
 
@@ -135,6 +142,9 @@ never blamed.
   sensitive internal services if you don't trust your users.
 * Programs are started with argument lists, never through a shell, and the link
   comes after `--`.
+* The one run that reads a local file is the download of a repaired HLS playlist
+  (`gapfree/` in the job's folder). Every address written into it is a public http(s)
+  one, checked by the same guard; tags with any other address are left out.
 * Cookies are stored under a `secret:` key: never logged, never in a backup. With
   MongoDB they are in your MongoDB.
 * Variables (tokens and keys, [VARIABLES.md](VARIABLES.md)) are stored the same way.

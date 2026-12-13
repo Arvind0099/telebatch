@@ -98,6 +98,7 @@ and `/control` accept.
 | `MAX_BATCH_ITEMS` | 5000 | 1–100000 | links per batch file, all its batches together |
 | `MAX_BATCH_FILE_MB` | 4 | 1–50 | size of a batch file, or of the text of a New batch on the dashboard |
 | `AUTO_RESUME` | true | | continue by itself after a restart; otherwise `/resume` |
+| `MISSING_PIECES_MAX_PERCENT` | 20 | 0–100 | an HLS video whose server has lost pieces is uploaded without them, up to this share of the picture or the sound; above it the file fails. 0 = never leave pieces out. See [Missing pieces](#missing-pieces) |
 | `ALLOW_PRIVATE_URLS` | false | | env-only · allow links into private networks. Only if you trust every user |
 
 ## Dashboard
@@ -143,6 +144,26 @@ The first two are **live** (group *YouTube*); `DENO_DIR` belongs to the containe
 | `LOG_LEVEL` | `INFO` | **live** · `DEBUG`, `INFO`, `WARNING`, `ERROR`. The environment's level applies until the database is open |
 | `TIMEZONE` | `TZ`, else `UTC` | **live** · the zone of every time people read: log lines, the dashboard, bot messages, file names. A tz database name such as `Asia/Kolkata`, `Europe/Berlin`, `America/New_York`; abbreviations like `IST` are refused (ambiguous). Stored times stay UTC, so changing it changes no data |
 | `UPDATE_YTDLP` | `true` | container only: update yt-dlp on every start |
+
+## Missing pieces
+
+An HLS video (`.m3u8`) is made of thousands of small pieces. Old archives sometimes
+lose a few: the server answers 404 or 410 for them, and the download stops there.
+Then, and only then, the bot asks the server for one byte of every piece, writes a copy
+of the playlist without the pieces that are gone, and downloads the video once more
+from that copy. The upload says what was left out, for example "Left out 2 pieces the
+server no longer has (picture: 5, 12), about 4 s. The video jumps there.", and so do
+the batch summary and the history on the dashboard.
+
+* Only a clear 404/410 counts as gone. A 403 or a timeout counts as there.
+* If more than `MISSING_PIECES_MAX_PERCENT` of a track is gone, the file fails with
+  "too many pieces missing on the server (n of m)". With 0 it always fails with
+  "a piece of the video is missing on the server".
+* The look-up sends the headers of your [variables](VARIABLES.md) (each only to its
+  own domains), but no cookies. If the site's pieces need cookies, it finds nothing,
+  downloads the link once more, and the file fails with the same reason.
+* Links that are not a playlist (a video page, DASH `.mpd`) are not repaired; they
+  fail with that reason too.
 
 ## How many slots?
 

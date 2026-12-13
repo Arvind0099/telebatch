@@ -215,7 +215,7 @@ class Store:
         def work(c: sqlite3.Connection) -> None:
             _put_file(c, job, parts, kind, source, now)
             _link(c, job, now)
-            _event(c, job, Outcome.UPLOADED, "", now)
+            _event(c, job, Outcome.UPLOADED, job.note, now)  # the history shows it
             c.execute("DELETE FROM queue WHERE id = ?", (job.id,))
             c.execute("UPDATE failures SET resolved = 1, updated_at = ? WHERE resolved = 0 AND url = ?",
                       (now, job.url))
@@ -647,7 +647,7 @@ class Store:
         now = time.time()
         changes = _upload_changes(job, parts, kind, source, now)
         event = {"ts": now, "user_id": job.user_id, "batch_name": job.batch_name, "title": job.title,
-                 "outcome": Outcome.UPLOADED.value, "reason": ""}
+                 "outcome": Outcome.UPLOADED.value, "reason": job.note}  # as job_uploaded writes it
         if job.tag:
             event["tag"] = job.tag  # its API batch counts it at the replay
         line = json.dumps({"v": 1, "ts": now, "changes": changes, "event": event}, ensure_ascii=False,

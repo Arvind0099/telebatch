@@ -158,6 +158,9 @@ class Settings:
     max_batch_file_mb: int = 4
     auto_resume: bool = True
     allow_private_urls: bool = False
+    # HLS pieces the server no longer has: at most this share (in %) of a
+    # track is left out; above it, or at 0, the file fails instead.
+    missing_pieces_max_percent: int = 20
 
     # YouTube
     block_wait_minutes: int = 30     # links of a site that refuses the server wait this long; 0 = fail them
@@ -245,6 +248,7 @@ class Settings:
             max_batch_file_mb=r.live("max_batch_file_mb"),
             auto_resume=r.live("auto_resume"),
             allow_private_urls=r.flag("ALLOW_PRIVATE_URLS", demo),
+            missing_pieces_max_percent=r.live("missing_pieces_max_percent"),
             block_wait_minutes=r.live("block_wait_minutes"),
             youtube_fallback_clients=r.live("youtube_fallback_clients"),
             host=r.text("HOST", "127.0.0.1" if demo else d.host),
@@ -319,6 +323,10 @@ TUNABLES: tuple[Setting, ...] = (
             help="A file that was running when the bot died this many times more is failed, not resumed."),
     Setting("auto_resume", "Resume after a restart", "Reliability", "bool", None,
             short="Auto resume", env="AUTO_RESUME", help="Continue a stopped queue when the bot starts again."),
+    Setting("missing_pieces_max_percent", "Missing pieces left out", "Reliability", "int", None, lo=0, hi=100,
+            step=5, unit="%", zero="never", short="Missing pieces", env="MISSING_PIECES_MAX_PERCENT",
+            help="An HLS video whose server lost pieces (404/410) is uploaded without them while no track "
+                 "lost more than this share; above it the file fails. 0 never leaves pieces out."),
     # Limits
     Setting("max_file_mb", "Largest download", "Limits", "int", None, lo=0, hi=1_000_000, step=100,
             unit="MB", zero="no limit", short="Largest file", env="MAX_FILE_MB",

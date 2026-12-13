@@ -44,13 +44,21 @@ class Deferred(Exception):
 
 
 # Tool messages that mean "don't retry". Add to this list rather than
-# raising the number of attempts.
+# raising the number of attempts: retries inside a tool times attempts here
+# multiply (8 × 3 tries of a dead link is 24 pointless downloads).
+# Reason and tool output are both searched, and tool output holds URLs and
+# paths: keep the words specific ("DRM protected", not "DRM").
+# Not here: yt-dlp's "fragment N not found, unable to continue". It follows
+# a 503 as well as a 404; a missing piece is recognised by its 404 (sources/ytdlp.py).
 _PERMANENT = re.compile(
     r"HTTP Error (?:400|401|403|404|410|451)|status (?:400|401|403|404|410|451)\b"
     r"|Unsupported URL|is not a valid URL|Video unavailable|Private video|members-only"
-    r"|Sign in to confirm|login required|This video has been removed|copyright"
-    r"|DRM|No video formats found|Requested format is not available"
-    r"|No space left on device|name or service not known|certificate verify failed",
+    r"|Sign in to confirm|login required|This video has been removed|copyright (?:claim|grounds)"
+    r"|DRM[- ]protect|No video formats found|Requested format is not available"
+    r"|No space left on device|name or service not known|certificate verify failed"
+    r"|This video is not available|Invalid data found when processing input"
+    r"|Server returned 40[0134]|aria2c exited with code (?:3|24)\b|errorCode=3 Resource not found"
+    r"|not successful\. status=(?:401|403|404|410)\b",
     re.I)
 
 

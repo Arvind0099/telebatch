@@ -120,6 +120,8 @@ class TelegramStorage:
                  f"\n📦 {html.escape(clip(job.batch_name, 150))}"]
         if label:
             lines.append(f"🧩 {label}")
+        if job.note:
+            lines.append(f"⚠️ {html.escape(clip(job.note, 250))}")
         if options.get("caption"):
             lines.append(f"\n{html.escape(clip(options['caption'], 250))}")
         return "\n".join(lines)

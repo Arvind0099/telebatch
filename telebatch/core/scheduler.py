@@ -385,6 +385,7 @@ class Scheduler:
                 return
             await self.store.queue_running(job)
             fetched, source = await self._fetch(job)
+            job.note = fetched.note
             job.state = State.READY
             job.progress.start("Waiting for upload")
             self._ready.setdefault(job.user_id, deque()).append((job, fetched, source))
@@ -465,6 +466,10 @@ class Scheduler:
         # The file IS in the channel now. Close the job before anything else
         # can happen, and record it even if a cancel or shutdown arrives.
         if self._close(job, Outcome.UPLOADED):
+            if job.note:  # uploaded, but people should know something (pieces left out …)
+                LOG.warning("%s. %s (%s): %s", job.position, job.title, job.batch_name, job.note)
+                if job.run:
+                    job.run.notes.append((job.position, job.title, job.note))
             await asyncio.shield(self._spawn(self._record_upload(job, parts, fetched.kind, source)))
 
     # ── ending a job ────────────────────────────────────────────────

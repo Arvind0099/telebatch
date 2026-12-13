@@ -128,6 +128,22 @@ def summary(run: Run) -> str:
              f"❌ {c[Outcome.FAILED]} failed"]
     if c[Outcome.CANCELLED]:
         lines.append(f"🛑 {c[Outcome.CANCELLED]} cancelled")
+    if run.notes:
+        lines.append(f"⚠️ {len(run.notes)} uploaded with pieces left out")
+    return "\n".join(lines)
+
+
+NOTES_SHOWN = 10
+
+
+def notes_text(run: Run) -> str:
+    """Files of a batch that were uploaded with a remark (pieces the server
+    no longer had), for a message at the end of the batch."""
+    lines = [f"⚠️ <b>Uploaded with pieces left out</b> — {escape(clip(run.name, 80))}", ""]
+    for position, title, note in sorted(run.notes)[:NOTES_SHOWN]:
+        lines += [f"<b>{position}.</b> {escape(clip(title, 60))}", f"      {escape(clip(note, 250))}"]
+    if len(run.notes) > NOTES_SHOWN:
+        lines.append(f"… and {len(run.notes) - NOTES_SHOWN} more")
     return "\n".join(lines)
 
 

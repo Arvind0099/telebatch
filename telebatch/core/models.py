@@ -108,6 +108,7 @@ class Job:
     stage: str = "download"
     detail: str = ""
     command: str = ""
+    note: str = ""  # from the source (pieces left out …); shown, never saved in the queue
     progress: Progress = field(default_factory=Progress)
     run: Run | None = field(default=None, repr=False)
     # Runtime only, never saved (not in payload()): what this process has
@@ -152,6 +153,7 @@ class Run:
     counts: Counter = field(default_factory=Counter)
     recording: int = 0  # jobs that ended but are still being written down
     tag: str = ""       # the API batch it carries; the run id changes on resume, the tag doesn't
+    notes: list[tuple[int, str, str]] = field(default_factory=list)  # (position, title, note) of uploads
 
     @property
     def open(self) -> int:

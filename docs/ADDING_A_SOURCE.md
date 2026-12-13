@@ -14,7 +14,7 @@ class MySite(Source):
 | Method | Must | Purpose |
 |---|---|---|
 | `score(url)` | yes | 0 = not mine; 90+ = made for this site; 50 = generic; 1–10 = last resort. The highest wins. Keep it fast, no network |
-| `fetch(ctx)` | yes | write into `ctx.work_dir`, return `Fetched(path)` |
+| `fetch(ctx)` | yes | write into `ctx.work_dir`, return `Fetched(path)`; `Fetched(path, note="…")` for something people should know (it goes into the caption, the history and the batch summary) |
 | `lane(url)` | no | `Lane.LIGHT` for small files; default `HEAVY` |
 | `identity(url)` | no | two links with the same identity are the same file. Use the site's own id if it has one |
 | `variables` | no | a tuple of `VarSpec`: tokens or keys this source needs (see below) |
@@ -32,7 +32,7 @@ only `fetch` gets it filled in (`ctx.url`).
 | `ctx.var("NAME")` | the value of a variable for this user (their own, else the shared one), `""` when not set |
 | `ctx.http` | a shared aiohttp session that refuses private networks |
 | `ctx.target("mp4")` | a clean path for the result |
-| `await ctx.run([...])` | run a program: timeouts, kill on cancel and the failure log are taken care of |
+| `await ctx.run([...])` | run a program: timeouts, kill on cancel and the failure log are taken care of. `timeout=` shortens the limit of one run; `ctx.time_left()` is what is left of `JOB_TIMEOUT` when a source runs more than one program |
 | `ctx.progress.start("Downloading")`, `.update(done, total)`, `.set(percent)` | the live card |
 | `ctx.cookies_file` | a private copy of the owner's cookies, or `None` |
 | `ctx.cookies_rejected()` | call when the site says the cookies are no longer valid: the dashboard and `/cookies` show it |
@@ -76,6 +76,24 @@ Declared variables are only for code; they never go into links or headers. Value
 masked as `<NAME>` in logs, commands and failures, but a value you transform yourself
 (base64, signatures) is not: keep such text out of logs and errors. More in
 [VARIABLES.md](VARIABLES.md).
+
+## Wrapping a download tool
+
+* Read every output line (`on_line` sees stdout and stderr); the failure tail keeps
+  only stderr. yt-dlp, for one, reports a missing HLS piece on stdout.
+* An exit code of 0 is not success, and a file is not success either: some HLS tools
+  exit 0 when they give up, and an aborted download leaves a partial file. Look for
+  the tool's failure lines and check the result.
+* Temporary files belong in `ctx.work_dir` (programs already start there); the folder
+  is removed with the job.
+* Before running a tool a second time on a *different* playlist, start in an empty
+  folder: tools resume pieces by number, and would fill a gap with the wrong piece.
+* Keep the tool's own retries small: they multiply with `ATTEMPTS`. A new permanent
+  error is a new line in `_PERMANENT` (`core/errors.py`), not more attempts.
+* yt-dlp: `--downloader ffmpeg` turns off parallel pieces (`-N`); external downloaders
+  get only plain files, never HLS/DASH pieces.
+* A program killed by the system (SIGKILL, often the out-of-memory killer) fails at once
+  with "killed: the server ran out of memory": the same run would hit the same wall.
 
 A plugin that fails to load is logged and skipped. Plugins run inside the bot with all
 its rights, so only use code you trust.

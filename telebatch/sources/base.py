@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import re
 import shlex
+import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -49,10 +51,22 @@ def kind_of(path: Path) -> str:
     return "video" if suffix in VIDEO_EXT else "audio" if suffix in AUDIO_EXT else "document"
 
 
+OUT_OF_MEMORY = "killed: the server ran out of memory (try fewer HEAVY_SLOTS or a lower quality)"
+
+
+def killed_by_system(code: int, timed_out: str = "", platform: str = sys.platform) -> bool:
+    """SIGKILL that we did not send: the kernel's out-of-memory killer or a
+    memory guard. Our own timeout sets `timed_out`, and a cancel never gets
+    here. Trying again at once hits the same wall, and on a small server it
+    can take the bot down with it."""
+    return platform != "win32" and not timed_out and code in (-9, 137)
+
+
 @dataclass
 class Fetched:
     path: Path
     kind: str = ""  # "video" | "audio" | "document"; empty = by file extension
+    note: str = ""  # something people should know about the file (pieces left out …)
 
     def __post_init__(self) -> None:
         self.kind = self.kind or kind_of(self.path)
@@ -72,6 +86,12 @@ class FetchContext:
     # Call when the site says the cookies were refused ("no longer valid"):
     # the dashboard and /cookies then say so. Only for the jar this job got.
     cookies_rejected: Callable[[], None] = field(default=lambda: None, repr=False)
+    started: float = field(default_factory=time.monotonic)
+
+    def time_left(self) -> float:
+        """Seconds left of this attempt's JOB_TIMEOUT, for sources that run
+        more than one program."""
+        return self.settings.job_timeout - (time.monotonic() - self.started)
 
     @property
     def url(self) -> str:
@@ -101,19 +121,26 @@ class FetchContext:
         """A clean file name for the result."""
         return self.work_dir / f"{safe_name(self.job.title, limit=100)}.{ext.lstrip('.')}"
 
-    async def run(self, argv: Sequence[str], on_line: Callable[[str], None] | None = None) -> proc.ProcResult:
+    async def run(self, argv: Sequence[str], on_line: Callable[[str], None] | None = None,
+                  timeout: float | None = None) -> proc.ProcResult:
         """Run a program for this job: timeouts, live output and a clean kill
         on cancel are taken care of. The (masked) command and, on failure,
-        the last output end up in the failure log."""
+        the last output end up in the failure log. `timeout` shortens the
+        limit of this one run; JOB_TIMEOUT is always the most."""
         self.job.command = mask(shlex.join(argv))
         # Live settings: read once, so the limit and its message agree.
-        timeout, stall = self.settings.job_timeout, self.settings.stall_timeout
-        result = await proc.run(argv, on_line=on_line, timeout=timeout, stall=stall, cwd=str(self.work_dir))
+        job_timeout, stall = self.settings.job_timeout, self.settings.stall_timeout
+        limit = min(timeout, job_timeout) if timeout else job_timeout
+        result = await proc.run(argv, on_line=on_line, timeout=limit, stall=stall, cwd=str(self.work_dir))
         if result.timed_out == "total":
-            raise PermanentError(f"took longer than {max(1, round(timeout / 60))} minutes",
-                                 mask(result.tail()), self.job.command)
+            # The whole attempt's time is used up: name JOB_TIMEOUT, not what was left of it.
+            spent = timeout is None or self.time_left() <= 1
+            minutes = max(1, round((job_timeout if spent else limit) / 60))
+            raise PermanentError(f"took longer than {minutes} minutes", mask(result.tail()), self.job.command)
         if result.timed_out == "stall":
             raise JobError(f"no progress for {stall}s", mask(result.tail()), self.job.command)
+        if killed_by_system(result.code, result.timed_out):
+            raise PermanentError(OUT_OF_MEMORY, mask(result.tail()), self.job.command)
         return result
 
 

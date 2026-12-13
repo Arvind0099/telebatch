@@ -111,6 +111,11 @@ class Reporter:
             if await self._edit(card, text, markup):
                 break
             await asyncio.sleep(max(1.0, min(card.next_edit - time.monotonic(), 60)))
+        if run.notes:
+            try:
+                await self.app.client.send_message(run.user_id, views.notes_text(run))
+            except Exception as e:
+                LOG.info("Could not list the files with pieces left out: %s", e)
         if failed:
             page, _ = await self.app.store.failures_page(unresolved=True, limit=1000)
             rows = [r for r in page if r["user_id"] == run.user_id and r["batch_name"] == run.name]
