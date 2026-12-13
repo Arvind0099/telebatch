@@ -56,6 +56,11 @@ telebatch/
 | Deleting is marking (`deleted = 1`) | an absent row says nothing; a marked one can be merged |
 | Times are stored as Unix seconds and turned into text only on the way out, in `TIMEZONE` (`utils/clock.py`; `core.js` in the browser) | one clock for logs, dashboard and messages; old rows never need converting, and nothing is converted twice |
 | Per-day numbers count days of the zone (`clock.day_start`), never `ts // 86400` or `date(ts, 'unixepoch')` | those are UTC days: one evening would be split over two bars |
+| Nothing connects to the database before `open()`; files are checked, restored or repaired only before it | a connection creates the file, and an early one stops the backup from being restored onto a fresh disk. An open file can't be replaced safely |
+| A downloaded backup or a damaged file is checked and salvaged, never used as it is, and never stops the start | one damaged pinned backup would crash every fresh deploy, again and again |
+| A start resumes only queue rows of earlier processes (`queue.owner`) | a batch sent while the bot boots would run twice, and its running file would be blamed for a crash |
+| An upload Telegram accepted is recorded even when SQLite fails: rescue journal, and MongoDB directly | the outbox lives inside the file that failed |
+| A backup is checked before it is pinned, and never made while the file is damaged or a restore is pending | the pinned backup is what every fresh disk restores |
 
 ## Stopping
 

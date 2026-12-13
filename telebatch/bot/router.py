@@ -19,6 +19,7 @@ from typing import Any
 
 from telebatch.bot.access import Level
 from telebatch.core.errors import JobError
+from telebatch.db.sqlite import NotReady
 from telebatch.db.store import StoreError
 
 LOG = logging.getLogger("telebatch.bot")
@@ -43,6 +44,16 @@ class Button:
 
 COMMANDS: dict[str, Command] = {}
 BUTTONS: dict[str, Button] = {}
+
+# Telegram delivers updates as soon as the client runs, before the library is
+# open (and while the bot stops for a restart). Like the web's 503.
+STARTING = "⏳ The bot is starting, send that again in a few seconds."
+
+
+def starting(app) -> bool:
+    """Not ready yet (or stopping). Objects without the flag (tools, tests)
+    are always ready."""
+    return not getattr(app, "ready", True)
 
 
 def command(name: str, help: str, level: Level, usage: str = ""):
@@ -73,6 +84,9 @@ async def dispatch_command(app, message) -> None:
     found = COMMANDS.get(name.lstrip("/").split("@")[0].lower())
     if not found or not message.from_user:
         return
+    if starting(app):
+        await _try(message.reply_text, STARTING)
+        return
     if await app.access.level(message.from_user.id) < found.level:
         if found.level is Level.USER:
             await message.reply_text(no_access(message.from_user.id))
@@ -80,11 +94,22 @@ async def dispatch_command(app, message) -> None:
     await _guarded(message.reply_text, found.run, app, message, rest.strip())
 
 
+async def dispatch_message(app, message, handler: Handler) -> None:
+    """A document or a text with links (not a command)."""
+    if starting(app):
+        await _try(message.reply_text, STARTING)
+        return
+    await _guarded(message.reply_text, handler, app, message)
+
+
 async def dispatch_button(app, query) -> None:
     prefix, _, rest = (query.data or "").partition(":")
     found = BUTTONS.get(prefix)
     if not found:
         await query.answer()
+        return
+    if starting(app):
+        await _try(lambda text: query.answer(text, show_alert=True), STARTING)
         return
     if await app.access.level(query.from_user.id) < found.level:
         await query.answer("You have no access.", show_alert=True)
@@ -100,6 +125,8 @@ async def _guarded(say, fn: Handler, *args) -> None:
         await fn(*args)
     except (StoreError, JobError) as e:  # meant for the user
         await _try(say, str(e))
+    except NotReady as e:  # the library is loading (or closing)
+        await _try(say, f"⏳ {escape(str(e))}")
     except Exception as e:
         if type(e).__name__ in ("MessageNotModified", "MessageIdInvalid", "QueryIdInvalid"):
             return

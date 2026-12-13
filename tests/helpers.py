@@ -3,7 +3,9 @@ downloads and uploads."""
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
+import time
 import unittest
 from collections import Counter
 from dataclasses import replace
@@ -101,6 +103,7 @@ class Core:
     async def __aenter__(self):
         await self.db.open()
         await self.sync.start()
+        await self.store.replay_rescue()  # as App.start: before anything is resumed
         await self.scheduler.start()
         return self
 
@@ -128,6 +131,43 @@ class Core:
 
 def links(*names: str) -> list[Item]:
     return [Item(i, f"Title {n}", f"http://x/{n}") for i, n in enumerate(names, start=1)]
+
+
+async def fill(core, count: int = 6000, batches: int = 3) -> list[str]:
+    """A library of `count` files (links http://x/<n>) spread over `batches`
+    batches, written in one go. `core`: anything with .db and .store."""
+    ids = [await core.store.batch_for(f"Batch {b}") for b in range(batches)]
+    now = time.time()
+    parts = json.dumps([{"chat_id": -1001, "message_id": 1, "link": "https://t.me/c/1/1", "size": 10}])
+
+    def work(c):
+        c.executemany("INSERT INTO files (id, url, title, kind, size, parts, created_at, updated_at) "
+                      "VALUES (?, ?, ?, 'video', 10, ?, ?, ?)",
+                      [(f"f{i}", f"http://x/{i}", f"Lecture {i}", parts, now, now) for i in range(count)])
+        c.executemany("INSERT INTO batch_items (id, batch_id, file_id, position, title, updated_at) "
+                      "VALUES (?, ?, ?, ?, ?, ?)",
+                      [(f"{ids[i % batches]}:f{i}", ids[i % batches], f"f{i}", i, f"Lecture {i} कक्षा", now)
+                       for i in range(count)])
+    await core.db.write(work)
+    return ids
+
+
+JUNK = bytes((i * 37 + 11) % 256 for i in range(4096))
+
+
+def damage(path: Path, marker: bytes = b"http://x/", picks: tuple[float, ...] = (0.35, 0.36, 0.6)) -> int:
+    """Overwrite a few pages of a closed SQLite file with junk: pages that
+    hold `marker` (by default the links, i.e. the `files` table), so the
+    damage hits table rows and not only an index, which VACUUM would quietly
+    rebuild. → how many pages held the marker."""
+    data = path.read_bytes()
+    pages = [n for n in range(len(data) // 4096) if marker in data[n * 4096:(n + 1) * 4096]]
+    assert pages, "nothing to damage"
+    with open(path, "r+b") as f:
+        for at in picks:
+            f.seek(pages[min(int(len(pages) * at), len(pages) - 1)] * 4096)
+            f.write(JUNK)
+    return len(pages)
 
 
 class CoreTest(unittest.IsolatedAsyncioTestCase):

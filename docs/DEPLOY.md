@@ -84,4 +84,6 @@ Merging two libraries: reply to a backup file with `/restore`. It only adds.
 ## One instance only
 
 Run exactly one copy per bot token and database. The scheduler keeps its state in
-memory; a second copy would work on the same queue.
+memory; a second copy would work on the same queue. On Heroku keep *preboot* off: with
+it the new dyno starts while the old one still runs, and would resume the old one's
+queue.

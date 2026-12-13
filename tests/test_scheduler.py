@@ -1,7 +1,9 @@
 import asyncio
 import random
 import time
+from types import SimpleNamespace
 
+from telebatch.app import App
 from telebatch.core.models import Item, Lane, Outcome, State
 from tests.helpers import CoreTest, FakeSource, FakeStorage, links
 
@@ -249,3 +251,66 @@ class SchedulerTest(CoreTest):
             states = sorted(j.state.value for j in run.jobs.values())
             self.assertEqual(states, [State.DOWNLOADING.value] * 2 + [State.QUEUED.value])
             self.assertEqual(core.scheduler.slots()["heavy"], {"busy": 2, "limit": 2, "waiting": 1})
+
+    async def leftover(self, *names):
+        """A process that died with batch A running: its first file is
+        marked running in the saved queue."""
+        old = self.core(source=FakeSource(delay=30), heavy_slots=1)
+        await old.__aenter__()
+        await old.scheduler.submit(1, "A", links(*names))
+        await self.wait_for(lambda: old.source.started)
+        await asyncio.sleep(0.05)
+        await old.kill()
+
+    async def test_batch_sent_during_boot_runs_once(self):
+        await self.leftover("a1", "a2")
+        async with self.core(source=FakeSource(delay=0.3)) as core:
+            core.sync.ready.clear()  # the first pull from the remote is still running
+            resuming = asyncio.create_task(core.scheduler.resume())
+            await asyncio.sleep(0.05)
+            b = await core.scheduler.submit(2, "B", links("b1", "b2"), force=True)
+            await core.store.queue_running(next(iter(b.jobs.values())))  # it has started meanwhile
+            core.sync.ready.set()
+            runs = await resuming
+            crashes = {r["position"] * (1 if r["batch_name"] == "A" else -1): r["crashes"]
+                       for r in await core.db.rows("SELECT batch_name, position, crashes FROM queue")}
+            await core.idle()
+            self.assertEqual([r.name for r in runs], ["A"], "only the earlier process's batch is resumed")
+            self.assertEqual((crashes[1], crashes[2]), (1, 0), "the file that was running when it died")
+            self.assertEqual((crashes[-1], crashes[-2]), (0, 0), "a batch of this process is never blamed")
+            for name in ("a1", "a2", "b1", "b2"):
+                self.assertEqual(core.source.calls[f"http://x/{name}"], 1, name)
+                self.assertEqual(core.storage.uploaded.count(f"http://x/{name}"), 1, name)
+            self.assertEqual(b.counts[Outcome.UPLOADED], 2)
+            await self.assert_nothing_left(core)
+
+    async def test_leftover_queue_resumed_even_if_a_batch_started_first(self):
+        await self.leftover("a1", "a2")
+        async with self.core() as core:
+            await core.scheduler.submit(2, "B", links("b1"))  # sent before the resume ran
+            app = SimpleNamespace(scheduler=core.scheduler, reporter=None)
+            app.announce = App.announce.__get__(app)
+            self.assertEqual(await App.resume(app), 1)
+            await core.idle()
+            self.assertEqual(sorted(core.storage.uploaded), ["http://x/a1", "http://x/a2", "http://x/b1"])
+            self.assertEqual(await App.resume(app), 0, "nothing is left to resume")
+            await self.assert_nothing_left(core)
+
+    async def test_resume_twice_takes_each_job_once(self):
+        await self.leftover("a1", "a2", "a3")
+        async with self.core(source=FakeSource(delay=0.05)) as core:
+            first, second = await asyncio.gather(core.scheduler.resume(), core.scheduler.resume())
+            self.assertEqual(sorted(r.total for r in first + second), [3])
+            await core.idle()
+            self.assertEqual(sorted(core.storage.uploaded), [f"http://x/a{i}" for i in (1, 2, 3)])
+
+    async def test_a_clean_stop_keeps_a_crash_it_did_not_resume(self):
+        await self.leftover("a1", "a2")
+        async with self.core():  # nothing resumed (AUTO_RESUME off), then a clean stop
+            pass
+        async with self.core(source=FakeSource(delay=0.3)) as core:
+            [run] = await core.scheduler.resume()
+            crashes = {r["position"]: r["crashes"] for r in await core.db.rows("SELECT position, crashes FROM queue")}
+            self.assertEqual(crashes, {1: 1, 2: 0}, "the file that was running when the first process died")
+            await core.idle()
+            self.assertEqual(run.counts[Outcome.UPLOADED], 2)

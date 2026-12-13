@@ -25,7 +25,7 @@ SYNCED: dict[str, tuple[str, ...]] = {
     "batches": ("id", "name", "locked", "note", "created_at", "updated_at", "deleted"),
     "batch_items": ("id", "batch_id", "file_id", "position", "title", "updated_at", "deleted"),
     "queue": ("id", "user_id", "batch_id", "batch_name", "position", "payload", "state",
-              "crashes", "updated_at"),
+              "crashes", "updated_at", "owner"),
     "failures": ("id", "ts", "user_id", "batch_id", "batch_name", "title", "url", "stage",
                  "reason", "detail", "command", "payload", "resolved", "updated_at"),
     "kv": ("id", "value", "updated_at", "deleted"),
@@ -158,11 +158,17 @@ CREATE TRIGGER fts_upd AFTER UPDATE OF title ON batch_items WHEN OLD.title != NE
 END;
 """
 
+# Which process a saved queue row belongs to (Store.boot_id). A start resumes
+# only rows of earlier processes: a batch sent while the bot boots is never
+# loaded a second time, and its running file is never blamed for a crash.
+_QUEUE_OWNER = "ALTER TABLE queue ADD COLUMN owner TEXT NOT NULL DEFAULT '';"
+
 # Migration n brings a database to `PRAGMA user_version` n. Each script runs
 # in its own transaction (no BEGIN/COMMIT inside) and must stand on its own:
 # migrations are written in parallel, and a merge may put them in any order.
 MIGRATIONS: list[str] = [
     _V1 + outbox_triggers(*_V1_SYNCED),  # 1: the first release (never edit)
+    _QUEUE_OWNER,                         # queue.owner: rows of this process are not resumed
     # Append new scripts here, one per change.
 ]
 

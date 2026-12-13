@@ -13,6 +13,7 @@ from telebatch.bot.access import Access, Level
 from telebatch.bot.reporter import Reporter
 from telebatch.core.batchfile import parse_batch
 from telebatch.core.models import Job, Lane, Outcome, Run, State
+from telebatch.db.sqlite import STARTING, NotReady
 from telebatch.storage.telegram import TelegramStorage, message_link
 from telebatch.utils import clock
 from telebatch.utils.cache import TTLCache
@@ -268,6 +269,32 @@ class BotTest(CoreTest):
         self.assertTrue(stats.startswith("🕐 ") and stats.splitlines()[0].endswith(clock.label()), stats)
         self.assertIn("Anna", (await self.say("/users", SUDO)).text)
         self.assertIn("nothing to retry", (await self.say("/retry")).text)
+
+    async def test_starting_and_backup_refusals(self):
+        self.app.ready = False  # Telegram delivers before the library is open
+        self.assertIn("starting", (await self.say("/stats", OWNER)).text)
+        self.assertIn("starting", (await self.press("status:x")).alerts[0][0])
+        self.client.replies.clear()
+        await router.dispatch_message(self.app, Message(self.client, "a: http://x/a"), handlers.on_links)
+        self.assertIn("starting", self.client.replies[-1].text)
+        self.assertEqual(self.c.scheduler.runs, {})
+        self.app.ready = True
+
+        async def loading(*_):
+            raise NotReady(STARTING)
+        self.client.replies.clear()
+        await router._guarded(lambda text: self.client.send_message(0, text), loading)
+        self.assertIn("still loading", self.client.replies[-1].text)
+
+        self.app.db = self.c.db
+        self.app.backup_refusal = App.backup_refusal.__get__(self.app)
+        await self.c.store.meta_set("restore_pending", "The backup file can't be read: <b>")
+        reply = (await self.say("/backup", OWNER)).text
+        self.assertIn("did not work", reply)
+        self.assertIn("&lt;b&gt;", reply)
+        self.c.db.damaged = "database disk image is malformed"
+        self.assertIn("/restart repairs it", (await self.say("/backup force", OWNER)).text)
+        self.c.db.damaged = ""
 
     async def test_cookies_are_checked_and_stay_secret(self):
         bad = Message(self.client, document=SimpleNamespace(file_name="c.txt", file_size=5), data=b"hello")

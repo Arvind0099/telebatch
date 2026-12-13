@@ -11,6 +11,7 @@ from aiohttp import web
 
 from telebatch import __version__
 from telebatch.core.errors import JobError
+from telebatch.db.sqlite import NotReady
 from telebatch.db.store import StoreError
 from telebatch.utils import clock
 from telebatch.web import api
@@ -87,6 +88,8 @@ class WebServer:
             response = api.fail(e.reason, e.status)
         except (StoreError, JobError) as e:  # meant for the user
             response = api.fail(str(e), 400)
+        except NotReady as e:  # the library is loading (or closing)
+            response = api.fail(str(e), 503)
         except (asyncio.CancelledError, ConnectionResetError):
             raise
         except Exception:
@@ -118,7 +121,12 @@ class WebServer:
 
     # ── pages ───────────────────────────────────────────────────────
     async def health(self, request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok" if self.app.ready else "starting", "version": __version__})
+        # Always 200: a damaged file must not make an orchestrator restart a
+        # bot whose repair failed again and again.
+        db = self.app.db
+        database = "loading" if not db.opened.is_set() else "damaged" if db.damaged else "ok"
+        return web.json_response({"status": "ok" if self.app.ready else "starting", "version": __version__,
+                                  "database": database})
 
     async def home(self, request: web.Request):
         raise web.HTTPFound("/queue")

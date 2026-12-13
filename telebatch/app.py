@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import shutil
@@ -18,18 +19,21 @@ from telebatch.bot.access import Access
 from telebatch.config import Settings
 from telebatch.core.models import Run
 from telebatch.core.scheduler import Scheduler
+from telebatch.db.integrity import RepairFailed, RepairSkipped, has_library
 from telebatch.db.sqlite import Database
-from telebatch.db.store import Store, restore_if_empty
+from telebatch.db.store import Store, StoreError, restore_library
 from telebatch.db.sync import SyncEngine
 from telebatch.log import LogSystem
 from telebatch.sources import Registry
 from telebatch.storage.local import LocalStorage
 from telebatch.storage.telegram import TelegramStorage
 from telebatch.utils import clock
+from telebatch.utils.aio import in_thread
 from telebatch.utils.cache import TTLCache
 from telebatch.utils.masking import Masker
 from telebatch.utils.net import make_session
 from telebatch.utils.system import snapshot
+from telebatch.utils.text import clip
 
 LOG = logging.getLogger("telebatch")
 
@@ -65,6 +69,9 @@ class App:
         self._stop = asyncio.Event()
         self._restart = False
         self._jobs: list[asyncio.Task] = []
+        self._alerted: set[str] = set()  # owner alerts, once per kind per process
+        self.db.on_damage.append(self._on_damage)
+        self.store.on_rescue.append(self._on_rescue)
 
     # ── start ───────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -89,12 +96,16 @@ class App:
             await client.check_storage(self)
             self.storage = TelegramStorage(self.client, self.settings, self.user_options)
 
-        incoming = self.settings.data_dir / "restore.db.gz"
-        if await restore_if_empty(self.settings.db_path, lambda: self.storage.newest_backup(incoming)):
-            LOG.info("New disk: the library was restored from the newest backup")
-        await asyncio.to_thread(incoming.unlink, True)
+        # Nothing has the library open yet (Database refuses until open()):
+        # check it, or restore a fresh disk, then open it.
+        remember = await self._prepare_library()
         await self.db.open()
+        for key, value in remember.items():
+            await self.store.meta_set(key, value)
         await self.sync.start()
+        if "restore_pending" not in remember and await self.store.meta_get("restore_pending"):
+            await self._retry_restore()
+        await self.store.replay_rescue()  # before anything is resumed: no upload twice
 
         self._http = make_session(self.settings.allow_private_urls)
         self.scheduler = Scheduler(self.settings, self.store, self.sources, self.storage, self._http, self.cookies_for)
@@ -120,8 +131,8 @@ class App:
             LOG.exception("Resuming failed; /resume tries again")
 
     async def resume(self) -> int:
-        if self.scheduler.runs:  # their jobs are in the same table
-            return 0
+        """Continue what earlier processes left. Works while batches of this
+        one run: the queue rows know which process they belong to."""
         runs = await self.scheduler.resume()
         for run in runs:
             await self.announce(run, f"▶️ Continuing <b>{escape(run.name)}</b>: {run.open} file(s) left…")
@@ -130,6 +141,101 @@ class App:
     async def announce(self, run: Run, text: str) -> None:
         if self.reporter:
             await self.reporter.announce(run, text)
+
+    # ── the library file ────────────────────────────────────────────
+    async def _prepare_library(self) -> dict[str, str]:
+        """Before the database is opened: check (and repair) an existing
+        file, or restore a fresh disk from the newest backup. Never stops the
+        boot. → meta values to write once the database is open."""
+        path, remember = self.settings.db_path, {}
+        incoming = self.settings.data_dir / "restore.db.gz"
+        exists = await in_thread(has_library, path)
+        if exists and self.settings.db_check:
+            try:
+                note = await self.db.repair()
+            except RepairSkipped as e:
+                LOG.error("%s. Free some disk, then /restart", e)
+                self.db.damaged = str(e)
+                await self.alert_owners("repair", f"⚠️ <b>Library file damaged</b>\n\n{escape(_sentence(e))} "
+                                                  "Free some disk space, then /restart.")
+            except RepairFailed as e:
+                LOG.error("%s; starting from the newest backup", e)
+                await self.alert_owners("repair", f"⚠️ <b>Library file damaged</b>\n\n{escape(_sentence(e))} "
+                                                  "The bot starts from the newest backup instead.")
+                exists = False
+            except Exception as e:
+                LOG.warning("The library file could not be checked (%s: %s); it is used as it is", type(e).__name__, e)
+            else:
+                if note:
+                    LOG.warning("The library file %s", note)
+                    remember["last_repair"] = json.dumps({"ts": time.time(), "note": f"The library file {note}."})
+                    await self.alert_owners("repair", f"🛠 <b>Library file repaired at start</b>\n\nIt {escape(note)}.")
+        if not exists:
+            result = await restore_library(self.db, lambda: self.storage.newest_backup(incoming))
+            if result.state == "restored":
+                LOG.info("New disk: the library was restored from the newest backup (%s)", result.note)
+            elif result.state == "salvaged":
+                LOG.warning("New disk: the newest backup %s", result.note)
+                remember["last_repair"] = json.dumps({"ts": time.time(), "note": f"The restored backup {result.note}."})
+                await self.alert_owners("restore", f"🛠 <b>The newest backup was damaged</b>\n\nIt {escape(result.note)}.")
+            elif result.state == "failed":
+                LOG.error("The backup could not be restored (%s); starting with an empty library%s. Automatic "
+                          "backups are paused until a /restore works", result.reason,
+                          f", the file is kept as {result.kept}" if result.kept else "")
+                remember["restore_pending"] = result.reason
+                refill = " MongoDB fills it again." if self.sync.enabled else ""
+                await self.alert_owners("restore", f"⚠️ <b>The backup could not be restored</b> "
+                                                   f"({escape(result.reason)}).\n\nThe bot started with an empty "
+                                                   f"library.{refill} Automatic backups are paused, so the good backup "
+                                                   f"stays pinned: reply to it with /restore, or /backup force.")
+        await in_thread(incoming.unlink, True)
+        return remember
+
+    async def _retry_restore(self) -> None:
+        """A restore failed at an earlier start and the disk was kept: try the
+        newest backup again. Merging only adds; success ends the pause."""
+        incoming = self.settings.data_dir / "restore.db.gz"
+        try:
+            found = await self.storage.newest_backup(incoming)
+            if not found:
+                await self.store.meta_set("restore_pending", None)
+                LOG.info("A restore was pending, but no backup is pinned any more: backups go on")
+                return
+            counts = await self.store.merge_backup(found)
+            LOG.info("The pending restore worked: %s",
+                     ", ".join(f"{n:,} {t}" for t, n in counts.items() if n) or "nothing new")
+        except Exception as e:
+            LOG.warning("The pending restore failed again: %s: %s", type(e).__name__, e)
+        finally:
+            await in_thread(incoming.unlink, True)
+
+    async def alert_owners(self, key: str, text: str) -> None:
+        """A message to the owners, once per kind per process. Never raises."""
+        if key in self._alerted:
+            return
+        self._alerted.add(key)
+        if not self.client:
+            return
+        for user_id in self.settings.owner_ids:
+            try:
+                async with asyncio.timeout(15):
+                    await self.client.send_message(user_id, text)
+            except Exception as e:  # e.g. an owner who never opened the bot
+                LOG.info("Could not alert %s: %s", user_id, type(e).__name__)
+
+    def _alert_later(self, key: str, text: str) -> None:
+        if key not in self._alerted:
+            self._jobs.append(asyncio.create_task(self.alert_owners(key, text), name=f"alert-{key}"))
+
+    def _on_damage(self, reason: str) -> None:
+        self._alert_later("damaged", f"⚠️ <b>The library file is damaged</b> ({escape(clip(reason, 200))}).\n\n"
+                                     "Uploads are kept in a rescue journal meanwhile. /restart repairs the file; "
+                                     "don't /backup before.")
+
+    def _on_rescue(self, where: str) -> None:
+        self._alert_later("rescue", f"⚠️ <b>An upload could not be written to the library.</b>\n\nIt is kept in "
+                                    f"{escape(where)} and written into the library at the next start. The details "
+                                    "are in the log.")
 
     # ── run until told to stop ──────────────────────────────────────
     def request_stop(self, restart: bool = False) -> None:
@@ -208,7 +314,23 @@ class App:
         return await self._system.get_or("s", lambda: asyncio.to_thread(
             snapshot, self.settings.data_dir, self.settings.db_path))
 
-    async def backup(self) -> tuple[str, int]:
+    async def backup_refusal(self, force: bool = False) -> str:
+        """Why a backup must not be made now, or "". The pinned backup is what
+        every fresh disk restores: never pin a damaged or a near-empty
+        library over a good one."""
+        if self.db.damaged:
+            return (f"The library file is damaged ({clip(self.db.damaged, 160)}). Nothing was backed up. "
+                    "/restart repairs it, then back up.")
+        pending = await self.store.meta_get("restore_pending")
+        if pending and not force:
+            return (f"The last restore did not work ({clip(pending, 160)}): a backup now would replace the good "
+                    "one in the pin. /restore that backup first, or /backup force.")
+        return ""
+
+    async def backup(self, force: bool = False) -> tuple[str, int]:
+        refusal = await self.backup_refusal(force)
+        if refusal:
+            raise StoreError(refusal)
         name = f"telebatch-{clock.fmt(None, '%Y%m%d-%H%M%S')}.db.gz"
         path = self.settings.data_dir / name
         try:
@@ -219,22 +341,39 @@ class App:
         finally:
             await asyncio.to_thread(path.unlink, True)
         await self.store.set("backup:last", {"ts": time.time(), "size": size, "link": link, "items": totals["items"]})
+        if force and await self.store.meta_get("restore_pending"):
+            # The pin is this library now: nothing is left to protect.
+            await self.store.meta_set("restore_pending", None)
+            LOG.info("Backup forced past a pending restore: automatic backups go on")
         LOG.info("Backup stored (%d bytes)", size)
         return link, size
 
     async def _daily(self) -> None:
         """Automatic backup and housekeeping. Checks often, so a bot that is
         restarted every day still backs up on time."""
+        paused = ""
         while True:
             await asyncio.sleep(600)
             try:
                 last = (await self.store.get("backup:last", {})).get("ts", 0)
                 hours = self.settings.backup_hours
                 if hours and time.time() - last >= hours * 3600 and (await self.store.totals())["items"]:
+                    refusal = await self.backup_refusal()
+                    if refusal:
+                        if refusal != paused:
+                            LOG.warning("Automatic backup paused: %s", refusal)
+                        paused = refusal
+                        continue
+                    paused = ""
                     await self.store.housekeeping()
                     await self.backup()
             except Exception:
                 LOG.exception("Automatic backup failed")
+
+
+def _sentence(error: BaseException) -> str:
+    text = str(error).strip()
+    return (text[:1].upper() + text[1:]).rstrip(".") + "." if text else type(error).__name__
 
 
 def loop_factory() -> tuple[Callable[[], asyncio.AbstractEventLoop] | None, str]:

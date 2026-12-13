@@ -30,10 +30,10 @@ def register(app) -> None:
         await router.dispatch_command(app, message)
 
     async def on_document(_, message):
-        await router._guarded(message.reply_text, handlers.on_document, app, message)
+        await router.dispatch_message(app, message, handlers.on_document)
 
     async def on_links(_, message):
-        await router._guarded(message.reply_text, handlers.on_links, app, message)
+        await router.dispatch_message(app, message, handlers.on_links)
 
     async def on_button(_, query):
         await router.dispatch_button(app, query)

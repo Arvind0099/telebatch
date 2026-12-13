@@ -6,7 +6,8 @@ from pathlib import Path
 
 from telebatch.core.models import Job, Lane, Part
 from telebatch.db.remote import MemoryRemote
-from telebatch.db.store import StoreError, restore_if_empty
+from telebatch.db.sqlite import Database
+from telebatch.db.store import StoreError, restore_library
 from tests.helpers import Core, CoreTest, links
 
 
@@ -141,8 +142,10 @@ class DatabaseTest(CoreTest):
         async def fetch():
             return backup
         target = self.folder / "fresh" / "telebatch.db"
-        self.assertTrue(await restore_if_empty(target, fetch))
-        self.assertFalse(await restore_if_empty(target, fetch), "never replaces an existing database")
+        result = await restore_library(Database(target), fetch)
+        self.assertEqual((result.state, result.note), ("restored", "checked, no problem found"))
+        result = await restore_library(Database(target), fetch)
+        self.assertEqual(result.state, "none", "never replaces an existing database")
         async with self.core(folder=self.folder / "fresh") as again:
             self.assertEqual(await again.store.known_files(["f1"]), {"f1"})
             self.assertEqual((await again.store.get("user:1"))["quality"], "480")
@@ -280,7 +283,7 @@ class SyncTest(CoreTest):
 
         async def fetch():
             return backup
-        await restore_if_empty(target, fetch)
+        self.assertEqual((await restore_library(Database(target), fetch)).state, "restored")
         async with self.core(remote=remote, folder=self.folder / "fresh") as again:
             await self.settle(again)
             self.assertEqual(await again.store.known_files(["f1"]), set())
@@ -306,6 +309,32 @@ class SyncTest(CoreTest):
         async with self.core(remote=second) as core:
             await self.settle(core)
             self.assertIn("f1", self.rows(second, "files"))
+
+    async def test_pull_does_not_resurrect_a_local_delete(self):
+        remote = MemoryRemote()
+        async with self.core(remote=remote) as core:
+            await self.settle(core)
+            queued, failed = job(5), job(6)
+            failed.reason = "HTTP Error 404"
+            await core.store.queue_add([queued])
+            await core.store.job_failed(failed)
+            await core.sync.push_all()
+            self.assertEqual((len(self.rows(remote, "queue")), len(self.rows(remote, "failures"))), (1, 1))
+            core.sync._task.cancel()  # the deletes below are not pushed yet when the pull comes
+            await asyncio.gather(core.sync._task, return_exceptions=True)
+            await core.store.queue_drop([queued.id])
+            await core.store.clear_failures()
+            await core.sync.pull_all()
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM queue"), 0, "the job came back")
+            self.assertEqual(await core.db.value("SELECT COUNT(*) FROM failures"), 0, "the failure came back")
+            await core.sync.push_all()
+            self.assertEqual((self.rows(remote, "queue"), self.rows(remote, "failures")), ({}, {}))
+            # a row that exists here still takes a newer version from the remote
+            await core.store.queue_add([queued])
+            await core.sync.push_all()
+            remote.tables["queue"][queued.id].update(state="running", updated_at=time.time() + 5)
+            await core.sync.pull_all()
+            self.assertEqual(await core.db.value("SELECT state FROM queue"), "running")
 
     async def test_change_during_push_is_not_lost(self):
         remote = MemoryRemote()

@@ -490,10 +490,19 @@ async def cookies(app, message, args) -> None:
         await message.reply_text("Please delete the cookie file from this chat yourself.")
 
 
-@command("backup", "Save the library to the backup channel now", Level.OWNER)
+@command("backup", "Save the library to the backup channel now", Level.OWNER, "[force]")
 async def backup(app, message, args) -> None:
+    force = args.strip().lower() == "force"  # only past a pending restore, never past a damaged file
+    refusal = await app.backup_refusal(force)
+    if refusal:
+        await message.reply_text(f"⚠️ {escape(refusal)}")
+        return
     note = await message.reply_text("⏳ Making a backup…")
-    link, size = await app.backup()
+    try:
+        link, size = await app.backup(force)
+    except StoreError as e:
+        await note.edit_text(f"⚠️ {escape(str(e))}")
+        return
     await note.edit_text(f"✅ Backup stored ({human_size(size)}).\n{link}")
 
 
@@ -507,10 +516,16 @@ async def restore(app, message, args) -> None:
     path = Path(await source.download(file_name=str((app.settings.data_dir / "incoming.db.gz").resolve())))
     try:
         counts = await app.store.merge_backup(path)
+    except StoreError as e:
+        await note.edit_text(f"⚠️ {escape(str(e))}")
+        return
     finally:
         await asyncio.to_thread(path.unlink, True)
-    await note.edit_text("✅ <b>Merged.</b> Nothing was removed.\n\n" +
-                         "\n".join(f"{table}: +{n:,}" for table, n in counts.items()))
+    unreadable = counts.pop("unreadable", 0)
+    lines = ["✅ <b>Merged.</b> Nothing was removed.", "", *(f"{table}: +{n:,}" for table, n in counts.items())]
+    if unreadable:
+        lines += ["", f"🛠 The backup was damaged: {unreadable:,} unreadable row(s) were left out, the rest is in."]
+    await note.edit_text("\n".join(lines))
 
 
 @command("log", "The log file", Level.OWNER)

@@ -8,21 +8,39 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
+import os
 import shutil
 import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from telebatch.core.models import Job, Outcome, Part
+from telebatch.db.integrity import (
+    LibraryError,
+    has_library,
+    is_damage,
+    quick_check,
+    remove_sidecars,
+    remove_with_sidecars,
+    salvage,
+    stamp,
+)
 from telebatch.db.schema import LIBRARY, SYNCED, has_fts
 from telebatch.db.sqlite import Database
 from telebatch.db.sync import SyncEngine, chunks, merge_sql, row_values
+from telebatch.utils.aio import in_thread
 from telebatch.utils.cache import LRU, TTLCache
+from telebatch.utils.text import clip
+
+LOG = logging.getLogger("telebatch.db")
 
 IN_CHUNK = 400          # SQLite limits the number of "?" per statement
+RESCUED = ("files", "batch_items")  # what a rescue journal line may write (and delete a queue row)
 KEEP_EVENTS = 5000
 KEEP_FAILURES = 3000
 MAX_BACKUP_BYTES = 4 * 1024**3
@@ -30,6 +48,11 @@ MAX_BACKUP_BYTES = 4 * 1024**3
 
 class StoreError(ValueError):
     """The request makes no sense; the message is fit for the user."""
+
+
+def damaged_library(problem: str) -> StoreError:
+    return StoreError(f"The library is damaged ({clip(problem, 160)}). Nothing was backed up. "
+                      "/restart repairs it, then back up.")
 
 
 def _like(text: str) -> str:
@@ -69,12 +92,43 @@ def _event(c: sqlite3.Connection, job: Job, outcome: Outcome, reason: str, now: 
               (now, job.user_id, job.batch_name, job.title, outcome.value, reason))
 
 
+def _upload_changes(job: Job, parts: list[Part], kind: str, source: str, now: float) -> list[list]:
+    """The rows job_uploaded writes, as the sync sends them: [table, id, row]
+    (row None = delete)."""
+    file_row = {"id": job.file_id, "url": job.url, "title": job.title, "kind": kind, "source": source,
+                "quality": job.quality, "size": sum(p.size for p in parts),
+                "parts": json.dumps([p.as_dict() for p in parts]), "created_at": now, "updated_at": now,
+                "deleted": 0}
+    item_id = _item_id(job.batch_id, job.file_id)
+    item_row = {"id": item_id, "batch_id": job.batch_id, "file_id": job.file_id, "position": job.position,
+                "title": job.title, "updated_at": now, "deleted": 0}
+    return [["files", job.file_id, file_row], ["batch_items", item_id, item_row], ["queue", job.id, None]]
+
+
+def _append_line(path: Path, line: str) -> None:
+    """One line that survives a crash right after: flushed and synced."""
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 class Store:
     def __init__(self, db: Database, sync: SyncEngine):
         self.db, self.sync = db, sync
         self._known = LRU(50_000)        # file_id → True: "is it in the library?"
         self._kv = LRU(2_000)
         self._totals = TTLCache(ttl=15)
+        # This process. Queue rows it writes carry it: a start resumes only
+        # rows of earlier processes (never a batch sent while it boots).
+        self.boot_id = uuid.uuid4().hex[:12]
+        self.rescued = 0                                  # uploads kept in the rescue journal
+        self.on_rescue: list[Callable[[str], Any]] = []   # called with the reason, on the event loop
+
+    @property
+    def rescue_path(self) -> Path:
+        """Uploads Telegram accepted that the library could not record."""
+        return self.db.path.with_name("rescue.jsonl")
 
     async def _write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         result = await self.db.write(fn)
@@ -155,36 +209,50 @@ class Store:
     # ── the saved queue ─────────────────────────────────────────────
     async def queue_add(self, jobs: list[Job]) -> None:
         now = time.time()
-        rows = [(j.id, j.user_id, j.batch_id, j.batch_name, j.position, json.dumps(j.payload()), j.crashes, now)
-                for j in jobs]
+        rows = [(j.id, j.user_id, j.batch_id, j.batch_name, j.position, json.dumps(j.payload()), j.crashes, now,
+                 self.boot_id) for j in jobs]
         await self._write(lambda c: c.executemany(
-            "INSERT INTO queue (id, user_id, batch_id, batch_name, position, payload, state, crashes, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?) ON CONFLICT (id) DO UPDATE SET state = 'queued', "
-            "crashes = excluded.crashes, updated_at = excluded.updated_at", rows) and None)
+            "INSERT INTO queue (id, user_id, batch_id, batch_name, position, payload, state, crashes, updated_at, "
+            "owner) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?) ON CONFLICT (id) DO UPDATE SET state = 'queued', "
+            "crashes = excluded.crashes, updated_at = excluded.updated_at, owner = excluded.owner", rows) and None)
 
     async def queue_running(self, job: Job) -> None:
         await self._write(lambda c: c.execute("UPDATE queue SET state = 'running', updated_at = ? WHERE id = ?",
                                               (time.time(), job.id)) and None)
 
     async def queue_release(self) -> None:
-        """Clean shutdown: we stopped these, they did not crash."""
+        """Clean shutdown: we stopped these, they did not crash. Only rows of
+        this process: a row an earlier process left running (not resumed,
+        e.g. AUTO_RESUME off) keeps that, so the next start still charges
+        its crash."""
         await self._write(lambda c: c.execute(
-            "UPDATE queue SET state = 'queued', updated_at = ? WHERE state = 'running'", (time.time(),)) and None)
+            "UPDATE queue SET state = 'queued', updated_at = ? WHERE state = 'running' AND owner = ?",
+            (time.time(), self.boot_id)) and None)
 
     async def queue_load(self, max_crashes: int) -> tuple[list[Job], list[Job]]:
         """(jobs to resume, jobs to give up on). A job that was RUNNING when
         the process died gets one crash; jobs that only waited are never
-        blamed, so one killer file can't take the queue down with it."""
+        blamed, so one killer file can't take the queue down with it.
+
+        Only rows of EARLIER processes, and they become this one's in the
+        same transaction: a batch sent while the bot boots is never loaded
+        twice, its running file is never blamed, and two resumes at once
+        can't both take a row."""
         await self.sync.ready.wait()
+        me = self.boot_id
 
         def work(c: sqlite3.Connection) -> list[dict]:
             c.execute("UPDATE queue SET crashes = crashes + 1, state = 'queued', updated_at = ? "
-                      "WHERE state = 'running'", (time.time(),))
+                      "WHERE state = 'running' AND owner != ?", (time.time(), me))
             # Batches in the order they came, files in their own order.
-            return [dict(r) for r in c.execute(
+            rows = [dict(r) for r in c.execute(
                 "SELECT q.* FROM queue q JOIN (SELECT user_id, batch_id, MIN(updated_at) AS since FROM queue "
-                "GROUP BY user_id, batch_id) g ON g.user_id = q.user_id AND g.batch_id = q.batch_id "
-                "ORDER BY g.since, q.batch_id, q.position")]
+                "WHERE owner != ? GROUP BY user_id, batch_id) g ON g.user_id = q.user_id AND g.batch_id = q.batch_id "
+                "WHERE q.owner != ? ORDER BY g.since, q.batch_id, q.position", (me, me))]
+            # Claimed with updated_at left alone: the batch order survives
+            # another restart (the remote takes an equal timestamp).
+            c.executemany("UPDATE queue SET owner = ? WHERE id = ?", [(me, r["id"]) for r in rows])
+            return rows
         resume: list[Job] = []
         give_up: list[Job] = []
         for row in await self._write(work):
@@ -449,35 +517,203 @@ class Store:
                                               "WHERE id = ?", (time.time(), key)) and None)
         self._kv.put(key, (None,))
 
+    # ── the library file: state, rescue journal ────────────────────
+    async def meta_get(self, key: str) -> str:
+        """Local bookkeeping (never synced, never in a backup)."""
+        return await self.db.value("SELECT value FROM meta WHERE key = ?", (key,), "") or ""
+
+    async def meta_set(self, key: str, value: str | None) -> None:
+        """None removes the key."""
+        if value is None:
+            await self.db.write(lambda c: c.execute("DELETE FROM meta WHERE key = ?", (key,)) and None)
+        else:
+            await self.db.write(lambda c: c.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, str(value))) and None)
+
+    async def library_state(self) -> dict:
+        """For /api/system and /stats: is the file healthy, is a restore
+        pending, was it repaired at start?"""
+        state = {"state": "damaged" if self.db.damaged else "ok", "reason": self.db.damaged,
+                 "restore_pending": "", "last_repair": None, "rescued": self.rescued}
+        try:
+            rows = dict(await self.db.read(lambda c: c.execute(
+                "SELECT key, value FROM meta WHERE key IN ('restore_pending', 'last_repair')").fetchall()))
+        except sqlite3.DatabaseError:
+            return state
+        state["restore_pending"] = rows.get("restore_pending", "")
+        try:
+            state["last_repair"] = json.loads(rows.get("last_repair") or "null")
+        except ValueError:
+            pass
+        return state
+
+    async def rescue_upload(self, job: Job, parts: list[Part], kind: str, source: str) -> None:
+        """job_uploaded could not be written (a damaged file, a full disk):
+        the upload IS in Telegram, so keep its record elsewhere. One JSON
+        line in the rescue journal (replayed at the next start) and, with a
+        remote, the rows straight to it (the outbox is inside the file that
+        failed). Raises only when neither took it."""
+        now = time.time()
+        changes = _upload_changes(job, parts, kind, source, now)
+        event = {"ts": now, "user_id": job.user_id, "batch_name": job.batch_name, "title": job.title,
+                 "outcome": Outcome.UPLOADED.value, "reason": ""}
+        line = json.dumps({"v": 1, "ts": now, "changes": changes, "event": event}, ensure_ascii=False,
+                          separators=(",", ":"))
+        kept: list[str] = []
+        try:
+            await in_thread(_append_line, self.rescue_path, line)
+            kept.append("the rescue journal")
+        except OSError as e:
+            LOG.error("The rescue journal could not be written: %s", e)
+        if self.sync.remote is not None:
+            try:
+                async with asyncio.timeout(10):
+                    await self.sync.remote.push([tuple(change) for change in changes])
+                kept.append("the remote")
+            except Exception as e:
+                LOG.warning("The rescued upload could not be sent to the remote: %s: %s", type(e).__name__, e)
+        if not kept:
+            raise RuntimeError("neither the rescue journal nor the remote took it")
+        self._known.put(job.file_id, True)  # the same file in another batch is not uploaded again
+        self.rescued += 1
+        # Its queue row, if the file still takes that: otherwise a clean stop
+        # would push it to the remote again. Where it can't, the replay at
+        # the next start removes it (and the remote knows the file).
+        try:
+            await self.db.write(lambda c: c.execute("DELETE FROM queue WHERE id = ?", (job.id,)) and None)
+        except Exception as e:
+            LOG.info("The queue row of a rescued upload stays until the next start (%s)", type(e).__name__)
+        LOG.warning("An upload is kept in %s (%d so far); the library gets it at the next start",
+                    " and ".join(kept), self.rescued)
+        loop = asyncio.get_running_loop()
+        for callback in self.on_rescue:
+            loop.call_soon(callback, " and ".join(kept))
+
+    async def replay_rescue(self) -> int:
+        """At start, after open() and sync.start() and BEFORE the queue is
+        resumed: write the uploads kept in the rescue journal into the
+        library. The newer version of a row wins; the queue rows go, so
+        nothing is uploaded twice. The journal is removed when it is in."""
+        path = self.rescue_path
+        if not await in_thread(path.exists):
+            return 0
+        try:
+            text = await in_thread(path.read_text, "utf-8", "replace")
+        except OSError as e:
+            LOG.error("The rescue journal can't be read (%s); it is kept", e)
+            return 0
+        entries, torn = [], 0
+        for line in text.splitlines():
+            try:
+                entry = json.loads(line)
+                if entry.get("v") != 1 or not isinstance(entry.get("changes"), list):
+                    raise ValueError("unknown entry")
+            except (ValueError, AttributeError):
+                torn += line.strip() != ""  # a line cut by a crash: nothing to do
+                continue
+            entries.append(entry)
+
+        def work(c: sqlite3.Connection) -> None:
+            for entry in entries:
+                for change in entry["changes"]:
+                    if not (isinstance(change, list) and len(change) == 3) or not change[1]:
+                        continue
+                    table, key, row = change
+                    if row is None and table == "queue":
+                        c.execute("DELETE FROM queue WHERE id = ?", (str(key),))
+                    elif isinstance(row, dict) and table in RESCUED:
+                        c.execute(merge_sql(table), row_values(table, {**row, "id": str(key)}))
+                        if table == "files" and row.get("url"):  # as job_uploaded does
+                            c.execute("UPDATE failures SET resolved = 1, updated_at = ? WHERE resolved = 0 "
+                                      "AND url = ?", (time.time(), str(row["url"])))
+                event = entry.get("event")
+                if isinstance(event, dict):
+                    c.execute("INSERT INTO events (ts, user_id, batch_name, title, outcome, reason) "
+                              "VALUES (?, ?, ?, ?, ?, ?)",
+                              (float(event.get("ts") or entry.get("ts") or time.time()), int(event.get("user_id") or 0),
+                               str(event.get("batch_name") or ""), str(event.get("title") or ""),
+                               str(event.get("outcome") or Outcome.UPLOADED.value), str(event.get("reason") or "")))
+        try:
+            await self._write(work)
+        except Exception:
+            LOG.exception("The rescue journal could not be written into the library; it is kept for the next start")
+            return 0
+        await in_thread(path.unlink, True)
+        self._known.clear()
+        self._totals.clear()
+        LOG.info("Rescue journal: %d upload(s) written into the library%s", len(entries),
+                 f", {torn} unreadable line(s) skipped" if torn else "")
+        return len(entries)
+
     # ── backup, restore, housekeeping ───────────────────────────────
     async def make_backup(self, target: Path) -> Path:
         """A gzipped copy of the library. The queue, unsent sync notes and
-        anything stored under "secret:" stay out of it."""
+        anything stored under "secret:" stay out of it. It is checked before
+        it is packed: the pinned backup is what every fresh disk restores,
+        so a damaged one must never get there."""
         raw = target.with_suffix(".tmp")
-        await self.db.copy_to(raw)
 
-        def trim_and_pack() -> None:
+        def trim_check_pack() -> None:
             conn = sqlite3.connect(raw, isolation_level=None)
             try:
                 conn.execute("UPDATE meta SET value = '1' WHERE key = 'mute'")
+                # The unsent notes go below: a server restored from this copy
+                # must then send everything once.
+                conn.execute("UPDATE meta SET value = '1' WHERE key = 'needs_full_push' "
+                             "AND EXISTS (SELECT 1 FROM outbox)")
+                conn.execute("DELETE FROM meta WHERE key IN ('restore_pending', 'last_repair')")
                 conn.execute("DELETE FROM queue")
                 conn.execute("DELETE FROM outbox")
                 conn.execute("DELETE FROM kv WHERE id LIKE 'secret:%'")
                 conn.execute("VACUUM")
             finally:
                 conn.close()
+            problems = quick_check(raw)
+            if problems:
+                raise damaged_library(problems[0])
             with open(raw, "rb") as src, gzip.open(target, "wb", compresslevel=6) as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
-            raw.unlink()
-        await asyncio.to_thread(trim_and_pack)
+        try:
+            # VACUUM INTO rebuilds damaged index pages quietly, but raises on
+            # damaged table pages.
+            await self.db.copy_to(raw)
+            await in_thread(trim_check_pack)
+        except sqlite3.DatabaseError as e:
+            await in_thread(target.unlink, True)
+            if is_damage(e):
+                raise damaged_library(str(e)) from None
+            raise
+        except BaseException:
+            await in_thread(target.unlink, True)
+            raise
+        finally:
+            await in_thread(remove_with_sidecars, raw)
         return target
 
     async def merge_backup(self, path: Path) -> dict[str, int]:
         """Add what a backup knows and this database does not (or knows in
-        an older version). Never removes anything."""
+        an older version). Never removes anything. A damaged backup is
+        salvaged first and what can be read is merged ("unreadable" counts
+        the rows left out). Success ends a pending restore."""
         plain = path.with_suffix(".restore")
+        fixed = plain.with_name(plain.name + ".salvage")
+        unreadable = 0
         try:
-            await asyncio.to_thread(unpack_backup, path, plain)
+            await in_thread(unpack_backup, path, plain, False)
+            try:
+                problems = await in_thread(quick_check, plain)
+            except sqlite3.DatabaseError as e:
+                raise StoreError(f"The backup file can't be read: {e}") from None
+            if problems:
+                try:
+                    report = await in_thread(salvage, plain, fixed)
+                except Exception as e:
+                    raise StoreError(f"The backup file is damaged ({clip(problems[0], 120)}) and nothing could "
+                                     f"be saved from it: {e}") from None
+                await in_thread(os.replace, fixed, plain)
+                unreadable = report.unreadable
+                LOG.warning("The backup was damaged: %s", report.note())
 
             def work(c: sqlite3.Connection) -> dict[str, int]:
                 c.execute("ATTACH DATABASE ? AS old", (str(plain),))
@@ -495,6 +731,7 @@ class Store:
                             while part := rows.fetchmany(1000):
                                 for row in part:
                                     counts[table] += c.execute(sql, row_values(table, dict(row))).rowcount > 0
+                        c.execute("DELETE FROM meta WHERE key = 'restore_pending'")
                         c.execute("COMMIT")
                     except BaseException:
                         if c.in_transaction:
@@ -505,11 +742,13 @@ class Store:
                 return counts
             counts = await self.db.outside(work)
         finally:
-            plain.unlink(missing_ok=True)
+            await in_thread(remove_with_sidecars, plain)
+            await in_thread(remove_with_sidecars, fixed)
         self._known.clear()
         self._kv.clear()
         self._totals.clear()
         self.sync.nudge()
+        counts["unreadable"] = unreadable
         return counts
 
     async def housekeeping(self) -> None:
@@ -528,8 +767,11 @@ class Store:
                 "hit_rate": round(self._known.hits / asked * 100, 1) if asked else 0.0}
 
 
-def unpack_backup(source: Path, target: Path) -> None:
-    """Accepts .db and .db.gz. Refuses anything that is not our database."""
+def unpack_backup(source: Path, target: Path, check: bool = True) -> None:
+    """Accepts .db and .db.gz. Refuses anything that is not our database.
+    `check=False` leaves the integrity check to the caller, which can then
+    salvage a damaged file instead of refusing it."""
+    remove_with_sidecars(target)
     with open(source, "rb") as f:
         magic = f.read(16)
     if magic[:2] == b"\x1f\x8b":
@@ -550,7 +792,7 @@ def unpack_backup(source: Path, target: Path) -> None:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if not {"files", "batches", "batch_items"} <= tables:
             raise StoreError("That database is not a TeleBatch library.")
-        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        if check and conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise StoreError("The backup file is damaged.")
     except sqlite3.DatabaseError as e:
         raise StoreError(f"The backup file can't be read: {e}") from None
@@ -558,16 +800,70 @@ def unpack_backup(source: Path, target: Path) -> None:
         conn.close()
 
 
-async def restore_if_empty(db_path: Path, fetch: Callable[[], Awaitable[Path | None]]) -> bool:
+@dataclass
+class RestoreResult:
+    state: str        # none | restored | salvaged | failed
+    note: str = ""    # what happened, for the log
+    reason: str = ""  # why it failed
+    kept: str = ""    # the downloaded file, kept after a failure
+
+
+async def restore_library(db: Database, fetch: Callable[[], Awaitable[Path | None]], *, attempts: int = 3,
+                          pause: float = 2.0) -> RestoreResult:
     """Fresh disk (a container that was recreated): start from the newest
-    backup. Called before the database is opened."""
-    if db_path.exists():
-        return False
-    found = await fetch()
-    if not found:
-        return False
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = db_path.with_suffix(".incoming")
-    await asyncio.to_thread(unpack_backup, found, temp)
-    temp.replace(db_path)
-    return True
+    backup, checked and salvaged if damaged. Before the database is opened.
+
+    Never raises: the backup is a head start, not a requirement. A failure
+    (no download, not our file, nothing readable) leaves the disk empty and
+    says why; the caller starts empty and remembers it (restore_pending)."""
+    path = db.path
+    if await in_thread(has_library, path):
+        return RestoreResult("none", note="the library file exists")
+    incoming = path.with_name(path.name + ".incoming")
+
+    def prepare() -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        remove_sidecars(path)  # they belong to an older file and would be replayed onto this one
+        remove_with_sidecars(incoming)
+    found: Path | None = None
+    try:
+        await in_thread(prepare)
+        reason = ""
+        for attempt in range(1, attempts + 1):
+            try:
+                found, reason = await fetch(), ""
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                reason = f"the backup could not be fetched ({type(e).__name__}: {e})"
+                LOG.warning("Fetching the newest backup failed (attempt %d of %d): %s: %s",
+                            attempt, attempts, type(e).__name__, e)
+                if attempt < attempts:
+                    await asyncio.sleep(pause * 2 ** (attempt - 1))
+        if reason:
+            return RestoreResult("failed", reason=clip(reason, 300))
+        if not found:
+            return RestoreResult("none", note="no backup was found")
+        await in_thread(unpack_backup, Path(found), incoming, False)
+        note = await db.install_file(incoming)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        reason = str(e) if isinstance(e, (StoreError, LibraryError)) else f"{type(e).__name__}: {e}"
+        kept = await in_thread(_keep_failed, Path(found)) if found else ""
+        await in_thread(remove_with_sidecars, incoming)
+        return RestoreResult("failed", reason=clip(reason, 300), kept=kept)
+    return RestoreResult("salvaged" if note.startswith("was damaged") else "restored", note=note)
+
+
+def _keep_failed(found: Path) -> str:
+    """A backup that could not be restored stays next to the library."""
+    try:
+        if not found.exists():
+            return ""
+        kept = found.with_name(f"restore-failed-{stamp()}.db.gz")
+        os.replace(found, kept)
+        return kept.name
+    except OSError:
+        return ""

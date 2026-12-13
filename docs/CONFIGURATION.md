@@ -29,6 +29,7 @@ read too (real variables win). All problems are reported together at start-up.
 | `MONGO_DB` | `telebatch` | database name there |
 | `BACKUP_CHAT` | `STORAGE_CHAT` | where backups go. The newest one is pinned; that is how a fresh server finds it |
 | `BACKUP_HOURS` | `24` | 0 turns automatic backups off |
+| `DB_CHECK_ON_START` | `true` | check the library file at every start (`PRAGMA quick_check`, a few seconds per GB) and repair it if it is damaged; the damaged file is kept beside it |
 | `PLUGINS_DIR` | `plugins` | your own sources |
 
 ## Pipeline

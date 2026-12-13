@@ -135,11 +135,11 @@ class TelegramStorage:
         return message_link(message.chat.id, message.id)
 
     async def newest_backup(self, target: Path) -> Path | None:
-        try:
-            chat = await self.client.get_chat(self.settings.backup_chat or self.settings.storage_chat)
-        except Exception as e:
-            LOG.warning("Could not look for a backup: %s", e)
-            return None
+        """The pinned backup, downloaded to `target`; None when nothing is
+        pinned. Errors are raised: "could not look" is not "there is none",
+        and a fresh disk taken for an empty library would soon have its
+        empty backup pinned over the good one (the caller retries)."""
+        chat = await self.client.get_chat(self.settings.backup_chat or self.settings.storage_chat)
         message = getattr(chat, "pinned_message", None)
         if not message or not message.document or BACKUP_TAG not in (message.caption or ""):
             return None

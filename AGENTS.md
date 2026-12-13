@@ -8,6 +8,9 @@ changing the scheduler or the database. Run `python -m pytest` and `ruff check .
 - A job ends only through `Scheduler._close`, before any await. While `_stopping`,
   nothing is settled.
 - `asyncio.timeout`, not `wait_for`.
+- Nothing connects to the database before `Database.open()` (work waits, then raises
+  `NotReady`); `install_file()` and `repair()` run only before it. Queue rows carry
+  `owner` (`Store.boot_id`): a resume takes only rows of earlier processes.
 - Merging data is additive; deletions are rows marked `deleted`.
 - No aggregates over `files` / `batch_items` in a request; use `batch_stats`.
 - Settings only through `config.py`; no default credentials; secrets never in logs,

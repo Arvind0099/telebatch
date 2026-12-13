@@ -262,9 +262,11 @@ async def logs_download(request: web.Request) -> web.Response:
 
 async def system(request: web.Request) -> web.Response:
     app, s = app_of(request), app_of(request).settings
-    info, totals, sync, last, users = await asyncio.gather(
-        app.system(), app.store.totals(), app.sync.status(), app.store.get("backup:last", {}), app.access.users())
+    info, totals, sync, last, users, database = await asyncio.gather(
+        app.system(), app.store.totals(), app.sync.status(), app.store.get("backup:last", {}), app.access.users(),
+        app.store.library_state())
     return ok(system=info, totals=totals, sync=sync, cache=app.store.cache_stats(), backup=last, clock=clock.describe(),
+              database=database,
               users=[{"id": uid, "note": note} for uid, note in users.items()],
               sources=[src.name for src in app.sources.sources], cookies=bool(await app.store.get("secret:cookies")),
               settings={"heavy_slots": s.heavy_slots, "light_slots": s.light_slots, "upload_slots": s.upload_slots,
@@ -274,7 +276,9 @@ async def system(request: web.Request) -> web.Response:
 
 
 async def backup(request: web.Request) -> web.Response:
-    link, size = await app_of(request).backup()
+    """400 with the reason while the library is damaged or a restore is
+    pending (`force` overrides only the latter)."""
+    link, size = await app_of(request).backup(force=(await body(request)).get("force") is True)
     return ok(link=link, size=size)
 
 

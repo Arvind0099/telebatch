@@ -6,12 +6,13 @@ export function mount(page) {
   page.innerHTML = `
   <section class="bento" aria-label="System">
     <div class="tile feat col between rise"><div><div class="top"><span class="label">MongoDB sync</span><span class="gl">${icon('cloud')}</span></div><div class="big" id="sync">–</div><div class="sub" id="syncSub">&nbsp;</div></div></div>
-    <div class="tile col between rise"><div><div class="top"><span class="label">Backup</span><span class="gl">${icon('db')}</span></div><div class="big mid" id="bk">–</div><div class="sub" id="bkSub">&nbsp;</div></div><div class="row"><button class="btn sm pri" id="backup">Back up now</button><a class="btn sm" id="bkLink" target="_blank" rel="noopener" hidden>Open</a></div></div>
+    <div class="tile col between rise"><div><div class="top"><span class="label">Backup</span><span class="gl">${icon('db')}</span></div><div class="big mid" id="bk">–</div><div class="sub" id="bkSub">&nbsp;</div><div class="sub" id="libFile"></div></div><div class="row"><button class="btn sm pri" id="backup">Back up now</button><a class="btn sm" id="bkLink" target="_blank" rel="noopener" hidden>Open</a></div></div>
     ${stat('Files', 'nI', 'video')}${stat('Database', 'nDb', 'db')}${stat('Cache hits', 'nC', 'memory')}${stat('Cookies', 'nK', 'lock')}
   </section>
   <div class="two"><section class="tile"><div class="top"><span class="label">Who has access</span><span class="gl">${icon('users')}</span></div><div id="users"></div><div class="row spaced"><button class="btn sm" id="addUser">${icon('plus')} Add user</button></div></section>
   <section class="tile"><div class="label">Settings · changed through the environment</div><div id="settings"></div><div class="label spaced">Sources</div><div class="row wrap chips" id="sources"></div></section></div>`;
   const el = id => $('#' + id, page);
+  let pending = false;  // a restore did not work: a backup needs a "yes"
   const load = latest(async signal => {
     const d = await api('/api/system', {signal}), s = d.sync;
     el('sync').textContent = !s.enabled ? 'Off' : s.error ? 'Offline' : s.pending ? `${s.pending.toLocaleString()} to send` : 'In step';
@@ -20,6 +21,13 @@ export function mount(page) {
     el('bk').textContent = b.ts ? when(b.ts) : 'None yet';
     el('bkSub').textContent = b.ts ? `${size(b.size)} · ${(b.items || 0).toLocaleString()} files` : 'A backup is a copy of the library in Telegram.';
     el('bkLink').hidden = !/^https:/.test(b.link || ''); el('bkLink').href = b.link || '#';
+    const db = d.database || {}, fix = db.last_repair;
+    const [kind, line] = db.state === 'damaged' ? ['bad', `Library file damaged (${db.reason}). /restart repairs it.`]
+      : db.restore_pending ? ['warn', `Restore pending (${db.restore_pending}). Automatic backups wait.`]
+      : ['ok', fix ? `Library file healthy (repaired ${when(fix.ts)}: ${fix.note})` : 'Library file healthy'];
+    const kept = db.rescued ? ` ${db.rescued.toLocaleString()} upload(s) kept in the rescue journal until the next start.` : '';
+    el('libFile').innerHTML = `<span class="dot ${kind}"></span>${esc(line + kept)}`;
+    pending = !!db.restore_pending;
     setNumber(el('nI'), d.totals.items);
     el('nDb').textContent = size(d.system.db_size); el('nC').textContent = d.cache.hit_rate + '%'; el('nK').textContent = d.cookies ? 'Set' : 'None';
     el('users').innerHTML = d.users.map(u => `<div class="lrow"><span class="grow"><b>${esc(u.note || 'User')}</b> <span class="sub mono">${esc(u.id)}</span></span><button class="btn ico bad" data-deny="${esc(u.id)}" aria-label="Remove">${icon('x')}</button></div>`).join('') || '<div class="sub spaced">Only the owners and sudo users from the configuration.</div>';
@@ -31,7 +39,11 @@ export function mount(page) {
   page.onclick = async e => {
     const b = e.target.closest('button'); if (!b) return;
     try {
-      if (b.id === 'backup') { b.disabled = true; try { const r = await api('/api/backup', {method: 'POST'}); toast(`Backup stored (${size(r.size)})`, 'ok'); } finally { b.disabled = false; } }
+      if (b.id === 'backup') {
+        if (pending && !await ask({title: 'Back up anyway?', text: 'The last restore did not work. A backup now replaces the good one in the pin; restore that one first if you can.', confirm: 'Back up anyway', danger: true})) return;
+        b.disabled = true;
+        try { const r = await api('/api/backup', {method: 'POST', body: pending ? {force: true} : undefined}); toast(`Backup stored (${size(r.size)})`, 'ok'); } finally { b.disabled = false; }
+      }
       else if (b.id === 'addUser') {
         const form = await ask({title: 'Give access', confirm: 'Add', html: '<label class="label" for="ui">Telegram id</label><input class="field" id="ui" name="uid" inputmode="numeric" placeholder="123456789"><label class="label" for="un">Name</label><input class="field" id="un" name="note" maxlength="60">'});
         if (!form) return;

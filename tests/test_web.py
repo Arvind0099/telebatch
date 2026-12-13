@@ -1,5 +1,6 @@
 """The whole bot in demo mode, driven through its real web server."""
 import asyncio
+import gzip
 import json
 import logging
 import re
@@ -10,9 +11,10 @@ from aiohttp import web
 
 from telebatch.app import App
 from telebatch.config import Settings
+from telebatch.db.sqlite import STARTING, NotReady
 from telebatch.utils import clock
 from telebatch.web.security import ATTEMPTS, Sessions, same
-from tests.helpers import CoreTest
+from tests.helpers import CoreTest, damage, fill
 
 PASSWORD = "correct horse"
 
@@ -77,7 +79,8 @@ class WebTest(CoreTest):
 
     # ── access ──────────────────────────────────────────────────────
     async def test_everything_needs_a_sign_in(self):
-        self.assertEqual((await self.call("GET", "/health"))["status"], "ok")
+        health = await self.call("GET", "/health")
+        self.assertEqual((health["status"], health["database"]), ("ok", "ok"))
         for page in ("/", "/queue", "/library", "/system"):
             await self.call("GET", page, status=302)
         routes = [(r.method, re.sub(r"{\w+}", "x", r.resource.canonical)) for r in self.app.web._runner.app.router.routes()
@@ -298,3 +301,63 @@ class WebTest(CoreTest):
         await self.call("GET", "/api/nope", status=404)
         async with self.http.post(self.base + "/api/submit", data=b"{not json", headers={"X-Requested-With": "telebatch"}) as r:
             self.assertEqual(r.status, 400)
+
+    # ── the library file ────────────────────────────────────────────
+    async def test_a_damaged_library_is_repaired_at_start(self):
+        await fill(self.app, 3000)
+        path = self.app.settings.db_path
+        await self.shutdown()
+        damage(path)
+        await self.boot()
+        await self.login()
+        system = await self.call("GET", "/api/system")
+        self.assertEqual(system["database"]["state"], "ok")
+        self.assertIn("rows copied into a fresh file", system["database"]["last_repair"]["note"])
+        self.assertEqual(system["totals"]["items"], 3000)
+        self.assertGreater(await self.app.db.value("SELECT COUNT(*) FROM files"), 2500)
+        self.assertTrue([p for p in path.parent.iterdir() if p.name.startswith("telebatch.db.damaged-")],
+                        "the damaged file is kept")
+        self.assertEqual((await self.call("GET", "/health"))["database"], "ok")
+
+    async def test_a_bad_backup_never_stops_the_start(self):
+        await self.login()
+        await fill(self.app, 3000)
+        await self.call("POST", "/api/backup")
+        data = self.app.settings.data_dir
+        [packed] = (data / "storage" / "backups").glob("*.db.gz")
+        await self.shutdown()
+
+        def new_disk(backup: bytes):
+            for old in data.glob("telebatch.db*"):
+                old.unlink()
+            packed.write_bytes(gzip.compress(backup))
+        plain = self.folder / "plain.db"
+        plain.write_bytes(gzip.decompress(packed.read_bytes()))
+        damage(plain)
+        new_disk(plain.read_bytes())
+        await self.boot()  # damaged: what can be read is restored
+        await self.login()
+        system = await self.call("GET", "/api/system")
+        self.assertIn("The restored backup was damaged", system["database"]["last_repair"]["note"])
+        self.assertEqual((system["database"]["restore_pending"], system["totals"]["items"]), ("", 3000))
+        await self.shutdown()
+
+        new_disk(b"SQLite format 3\x00" + b"\xff" * 9000)
+        await self.boot()  # unusable: an empty library, and the boot goes on
+        await self.login()
+        database = (await self.call("GET", "/api/system"))["database"]
+        self.assertIn("can't be read", database["restore_pending"])
+        self.assertEqual(await self.app.db.value("SELECT COUNT(*) FROM files"), 0)
+        self.assertEqual(len(list(data.glob("restore-failed-*.db.gz"))), 1, "the backup is kept")
+        self.assertIn("did not work", (await self.call("POST", "/api/backup", status=400))["error"])
+        await self.call("POST", "/api/backup", {"force": True})
+        self.assertEqual((await self.call("GET", "/api/system"))["database"]["restore_pending"], "")
+
+    async def test_a_library_that_is_not_open_answers_503(self):
+        await self.login()
+
+        async def loading():
+            raise NotReady(STARTING)
+        self.app.store.totals = loading
+        self.assertIn("still loading", (await self.call("GET", "/api/system", status=503))["error"])
+        del self.app.store.totals

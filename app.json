@@ -15,7 +15,8 @@
     "SECRET_KEY": { "description": "Signs the dashboard sessions", "generator": "secret" },
     "TRUST_PROXY": { "description": "Heroku puts a proxy in front", "value": "true" },
     "HEAVY_SLOTS": { "description": "Videos at the same time (1 on a 512 MB dyno)", "value": "1" },
-    "TIMEZONE": { "description": "Time zone for logs, dashboard and messages, like Asia/Kolkata or Europe/Berlin", "value": "UTC", "required": false }
+    "TIMEZONE": { "description": "Time zone for logs, dashboard and messages, like Asia/Kolkata or Europe/Berlin", "value": "UTC", "required": false },
+    "DB_CHECK_ON_START": { "description": "Check the library file at every start and repair it if it is damaged", "value": "true", "required": false }
   },
   "formation": { "web": { "quantity": 1 } }
 }

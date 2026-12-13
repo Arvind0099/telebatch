@@ -100,7 +100,8 @@ input[type=checkbox]{width:17px;height:17px;accent-color:var(--a1);flex:none;cur
 .chip.a1{color:color-mix(in srgb,var(--a1) 72%,var(--text));border-color:color-mix(in srgb,var(--a1) 34%,transparent)}
 .chip.a2{color:color-mix(in srgb,var(--a2) 72%,var(--text));border-color:color-mix(in srgb,var(--a2) 34%,transparent)}
 .chip.btnlike{height:30px;padding:0 12px;cursor:pointer}.chip.btnlike[aria-pressed=false]{opacity:.4}.chip.fix{width:88px;justify-content:center}
-.dot{display:inline-block;margin-right:3px;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}.dot.ok{color:var(--ok)}.dot.warn{color:var(--warn)}
+.dot{display:inline-block;margin-right:3px;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}.dot.ok{color:var(--ok)}.dot.warn{color:var(--warn)}.dot.bad{color:var(--bad)}
+#libFile{margin-top:4px;overflow-wrap:anywhere}
 .dot.live{animation:ping 1.8s infinite}@keyframes ping{0%{box-shadow:0 0 0 0 currentColor}70%,100%{box-shadow:0 0 0 7px transparent}}
 .bar{height:6px;border-radius:99px;background:var(--raise);overflow:hidden}.bar>i{display:block;height:100%;width:0;border-radius:inherit;transition:width .6s cubic-bezier(.2,.7,.2,1);background:linear-gradient(90deg,var(--a1),var(--a2))}
 .spin{display:inline-block;width:15px;height:15px;border-radius:50%;border:2px solid var(--line2);border-top-color:var(--a2);animation:spin .7s linear infinite;vertical-align:-3px}@keyframes spin{to{transform:rotate(360deg)}}

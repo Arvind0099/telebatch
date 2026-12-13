@@ -6,7 +6,7 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 
 | Method | Path | Input | Result |
 |---|---|---|---|
-| GET | `/health` | no sign-in | `status`: `ok` or `starting` |
+| GET | `/health` | no sign-in | `status`: `ok` or `starting`; `database`: `loading`, `ok` or `damaged` (always 200) |
 | GET | `/api/status` | | `runs`, `finished`, `slots`, `system` |
 | GET | `/api/stream` | | the same as server-sent events, whenever it changes |
 | POST | `/api/submit` | `name`, `text`, `quality`, `force` | `id`, `total`, `problems` |
@@ -25,8 +25,8 @@ everything that changes something, the header `X-Requested-With: telebatch`.
 | GET | `/api/history` | `?outcome=&limit=` (≤ 1000) | `events` |
 | GET | `/api/logs` | `?since=` | `entries`, `last` |
 | GET | `/api/logs/download` | | the masked log file |
-| GET | `/api/system` | | sync, backup, users, settings, `clock` |
-| POST | `/api/backup` | | `link`, `size` |
+| GET | `/api/system` | | sync, backup, users, settings, `clock`, `database` |
+| POST | `/api/backup` | `force` (optional) | `link`, `size`; 400 with the reason while the library file is damaged or a restore is pending (`force: true` overrides only the latter) |
 | POST | `/api/users` | `id`, `note` | |
 | DELETE | `/api/users/{id}` | | `cancelled` |
 
@@ -34,5 +34,10 @@ Times in answers are Unix seconds (UTC). The dashboard formats them in the bot's
 `TIMEZONE`, which `/api/system` names in `clock`: `zone`, `label` (`IST`), `offset`
 (`UTC+05:30`) and `now`.
 
+`database` in `/api/system`: `state` (`ok` or `damaged`), `reason`, `restore_pending`
+(why the last restore did not work, or empty), `last_repair` (`{ts, note}` of the last
+repair at start, or null) and `rescued` (uploads kept in the rescue journal since the
+start).
+
 Status codes: 400 bad input, 401 sign in, 403 missing header, 404 gone, 409 already
-done, 429 too many sign-in attempts, 503 starting.
+done, 429 too many sign-in attempts, 503 starting (or the library is still loading).

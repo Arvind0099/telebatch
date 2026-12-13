@@ -111,6 +111,7 @@ class Settings:
     mongo_uri: str = field(default="", repr=False)
     mongo_db: str = "telebatch"
     backup_hours: int = 24
+    db_check: bool = True  # quick_check the library file at start, repair it if damaged
 
     # Pipeline
     heavy_slots: int = 2
@@ -182,6 +183,7 @@ class Settings:
             mongo_uri=r.text("MONGO_URI"),
             mongo_db=r.text("MONGO_DB", d.mongo_db),
             backup_hours=r.number("BACKUP_HOURS", d.backup_hours, 0, 24 * 30),
+            db_check=r.flag("DB_CHECK_ON_START", d.db_check),
             heavy_slots=r.number("HEAVY_SLOTS", d.heavy_slots, 1, 32),
             light_slots=r.number("LIGHT_SLOTS", d.light_slots, 1, 64),
             upload_slots=r.number("UPLOAD_SLOTS", d.upload_slots, 1, 32),

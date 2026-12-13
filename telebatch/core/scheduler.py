@@ -35,6 +35,7 @@ import aiohttp
 from telebatch.config import Settings
 from telebatch.core.errors import JobError, PermanentError, UnsupportedURL, backoff, describe, is_permanent
 from telebatch.core.models import Item, Job, Lane, Outcome, Part, Run, State
+from telebatch.db.integrity import is_damage
 from telebatch.db.store import Store
 from telebatch.sources import FetchContext, Fetched, Registry
 from telebatch.storage import Storage
@@ -152,6 +153,12 @@ class Scheduler:
         """Continue what the last run left. Jobs that killed the process
         too often are given up on."""
         jobs, hopeless = await self.store.queue_load(self.settings.max_crashes)
+        # queue_load returns only rows of earlier processes; this is the
+        # second line of defence against running one job twice.
+        active = {job_id for run in self.runs.values() for job_id in run.jobs} | set(self._tasks)
+        if any(job.id in active for job in jobs):
+            LOG.warning("Resume skipped %d job(s) that are running already", sum(job.id in active for job in jobs))
+            jobs = [job for job in jobs if job.id not in active]
         for job in hopeless:
             job.reason, job.stage = f"interrupted by {job.crashes} crashes in a row", "resume"
             await self.store.job_failed(job)
@@ -425,8 +432,15 @@ class Scheduler:
             try:
                 await self.store.job_uploaded(job, parts, kind, source)
                 break
-            except Exception:
+            except Exception as e:
                 LOG.exception("Could not record the upload of %s (attempt %d)", job.title, attempt)
+                if is_damage(e) or attempt == 3:  # retrying a damaged file is pointless
+                    try:
+                        await self.store.rescue_upload(job, parts, kind, source)
+                    except Exception:
+                        # The queue row is still there: the next start does it again.
+                        LOG.exception("The upload of %s is recorded NOWHERE", job.title)
+                    break
                 await asyncio.sleep(attempt)
         self._free_file(job)
         await self._release()

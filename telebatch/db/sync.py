@@ -206,13 +206,31 @@ class SyncEngine:
 
 
 def merge_rows(c: sqlite3.Connection, table: str, rows: list[dict]) -> int:
-    """Apply foreign rows without echoing them back through the outbox."""
+    """Apply foreign rows without echoing them back through the outbox.
+
+    A row deleted here whose delete is not pushed yet (its note is still in
+    the outbox) is not brought back: jobs that end during the start-up pull
+    delete their queue rows, and a resurrected row would be pushed again and
+    resumed at the next start. Rows that exist here keep newer-wins."""
     muted = c.execute("SELECT value FROM meta WHERE key = 'mute'").fetchone()[0]
     c.execute("UPDATE meta SET value = '1' WHERE key = 'mute'")
     sql = merge_sql(table)
+    pending = _pending_deletes(c, table, [str(row["id"]) for row in rows if row.get("id")])
     applied = 0
     for row in rows:
-        if row.get("id"):
+        if row.get("id") and str(row["id"]) not in pending:
             applied += c.execute(sql, row_values(table, row)).rowcount > 0
     c.execute("UPDATE meta SET value = ? WHERE key = 'mute'", (muted,))
     return applied
+
+
+def _pending_deletes(c: sqlite3.Connection, table: str, ids: list[str]) -> set[str]:
+    """Which of these ids were deleted here and not pushed yet. Asked for the
+    pulled ids only: after a full-push arm every row has a note."""
+    found: set[str] = set()
+    for part in chunks(ids, 400):
+        marks = ",".join("?" * len(part))
+        found.update(r[0] for r in c.execute(
+            f"SELECT o.id FROM outbox o WHERE o.tbl = ? AND o.id IN ({marks}) "
+            f"AND NOT EXISTS (SELECT 1 FROM {table} t WHERE t.id = o.id)", (table, *part)))
+    return found
