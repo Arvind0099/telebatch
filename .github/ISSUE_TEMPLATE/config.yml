@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/Arvind0099/telebatch/security/advisories/new
+    about: Privately, please. Never in a public issue.
+  - name: Setup questions
+    url: https://github.com/Arvind0099/telebatch#faq-and-troubleshooting
+    about: The FAQ and the deploy guides answer most of them.

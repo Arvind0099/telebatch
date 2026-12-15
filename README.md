@@ -1,17 +1,15 @@
 <div align="center">
 
-<img src="docs/images/banner.svg" width="420" alt="TeleBatch">
-
-### Drop a file of links into Telegram. Get every file downloaded, uploaded and catalogued.
-
-<sub>A self-hosted <b>TXT downloader &amp; uploader</b> for Telegram · live web dashboard · REST API · runs on a 512&nbsp;MB box</sub>
-
-<br><br>
+<img src="docs/images/banner.svg" width="100%" alt="TeleBatch: TXT downloader and uploader for Telegram. Send a .txt of links, get a tidy Telegram library.">
 
 [![Tests](https://img.shields.io/github/actions/workflow/status/Arvind0099/telebatch/ci.yml?branch=main&style=for-the-badge&label=tests&logo=githubactions&logoColor=white)](https://github.com/Arvind0099/telebatch/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docs/DEPLOY.md#docker-compose-on-any-vps)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-8B5CF6?style=for-the-badge)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/Arvind0099/telebatch?style=for-the-badge&logo=github&color=E3B341&label=stars)](https://github.com/Arvind0099/telebatch/stargazers)
+[![Last commit](https://img.shields.io/github/last-commit/Arvind0099/telebatch?style=for-the-badge&logo=git&logoColor=white&color=0EA5E9&label=updated)](https://github.com/Arvind0099/telebatch/commits/main)
+
+**Drop a file of links into Telegram. Get every file downloaded, uploaded and catalogued.**
 
 <code>txt downloader</code> <code>txt uploader</code> <code>txt to video</code> <code>telegram uploader</code> <code>bulk downloader</code> <code>m3u8 / HLS</code> <code>yt-dlp</code> <code>self-hosted</code>
 
@@ -651,7 +649,13 @@ python -m pytest        # no internet, no Telegram account
 ruff check .
 ```
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Security problems: please report them privately, see [SECURITY.md](SECURITY.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and be kind: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+<p align="center">
+<a href="https://github.com/Arvind0099/telebatch/issues/new?template=bug_report.yml"><b>🐛 Report a bug</b></a> &nbsp;·&nbsp;
+<a href="https://github.com/Arvind0099/telebatch/issues/new?template=feature_request.yml"><b>💡 Suggest a feature</b></a> &nbsp;·&nbsp;
+<a href="https://github.com/Arvind0099/telebatch/security/advisories/new"><b>🔒 Report a security problem</b></a> (privately, see <a href="SECURITY.md">SECURITY.md</a>)
+</p>
 
 ## Use it responsibly
 

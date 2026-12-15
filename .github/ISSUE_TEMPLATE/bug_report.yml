@@ -1,0 +1,58 @@
+name: Bug report
+description: Something does not work as the README or the docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please **remove tokens, cookies, API keys and private links**
+        from everything you paste: issues are public. `/log` and the Logs page already mask secrets.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: The smallest batch file or the steps that show it. Use example.com for links.
+      placeholder: |
+        1. Send this batch: ...
+        2. Press Start
+        3. ...
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it run?
+      options:
+        - Docker on a VPS
+        - Linux VPS without Docker
+        - Windows (VPS over RDP or a PC)
+        - Heroku
+        - Render
+        - Termux (Android)
+        - Demo mode
+        - Somewhere else
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `python -m telebatch check`
+      description: It shows the versions of TeleBatch, Python, yt-dlp and ffmpeg, and what is missing.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines around the problem
+      render: text
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Before sending
+      options:
+        - label: I removed tokens, cookies, keys and private links from this issue.
+          required: true
